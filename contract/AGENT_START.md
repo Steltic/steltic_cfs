@@ -155,7 +155,8 @@ inches — fix the cfg BEFORE chasing numbers.
   `trib_scale`, a patched distribution, an engine that still loads a story where a line has no
   wall) is written to `model_vs_tributary_flags`. A line that STOPS at a story (empty segment
   list) is followed independently: its shear is transferred at that level by the lever rule (or
-  founded, `base_story`), exactly as the engine does, so a correctly declared discontinuity does
+  founded, `base_story`), as the engine does (walls of one line on foundations at different levels: the
+  equal-displacement shears are checked for equilibrium), so a correctly declared discontinuity does
   not flag. On a SEMI-RIGID diaphragm the coupled solve is compared with
   tributary directly. Each flag is either a model error (fix and re-run) or a stated idealization
   you JUSTIFY in `model_vs_tributary_flags_resolution`.
@@ -691,6 +692,29 @@ run present the new schedules and WAIT for the user before updating the report.
 - `cfs_sections.gross_props("600S162-54")` — gross properties; `cfs_sections.effective_area(name, f)`
   / `effective_Ix(name, f)` — Ae / Ixe at stress (S100 App. 1 EWM), validated against the SFIA
   tables.
+- **Zees** (`"800Z250-54"`) have their lips sloping OUTWARD, 50 degrees from the extension of the flange
+  (stated assumption, like the lip length: check both against the manufacturer). A, Ix, Iy, Ixy, Cw, the
+  principal axes, the flat widths and the effective section all follow from that outline. Never copy zee
+  values from a package made before this shape was corrected, and never mix the two: the earlier shape gave
+  smaller section properties and a HIGHER distortional stress. For a BIM profile use
+  `cfs_sections.lip_profile_fields(name)`; the profile measures the lip angle on the web side.
+- `cfs_buckling.elastic_buckling(name, Lb, Lm=None, Cb=1.0)` (or `local_buckling`,
+  `distortional_buckling`, `lateral_torsional`, `global_compression`) — ELASTIC stresses of lipped C- and
+  Z-sections by the analytical method of S100 Appendix 2, on the same outline. They are the inputs of the
+  strength curves in Chapters E and F; the strengths, the resistance factors and the governing limit state
+  remain your calculation.
+- **Distortional buckling of zees, bending AND compression: call `cfs_buckling.distortional_buckling(name,
+  "flexure"|"compression", Lm=...)`** (flange terms alone: `cfs_buckling.flange_terms(name)`). The flange
+  properties must be those of the lip sloping OUTWARD. If you calculate the check in your own script, take them
+  from that function; with the lip turned inward the stress in bending comes out 8 to 24 % too high for common
+  zees, which is unsafe.
+  In COMPRESSION the analytical stress of a zee is itself not conservative (0.34 against 0.29 of the yield load by
+  finite strip for the zee of the S100 commentary), and the function returns it with the status "not to be used
+  alone". Where this limit state governs, for example in a purlin that also works as a strut, a finite strip value
+  is required.
+  The flange table of S100 leaves out one term of a sloped lip; with it the stress would be 1 to 4 % lower.
+  Check distortional buckling of purlins and girts with THESE values unless the
+  clause you design by excludes that check (S100 I6.2.1 for a flange through-fastened to the panel).
 - `cfs_pipeline.build_package` — the package seeder (the pipeline calls it for you);
   `pipeline.merge_fills(name)` — carry fills from a `.filled.bak` into a re-seeded package.
 - Portal path: `cfs_frame.run(cfg)` — planar frame, FEET schema below (never `engine3d`).
@@ -701,13 +725,26 @@ whenever the cfg has `span_ft` (or `spans`). The cfg is in **FEET / PSF / MPH / 
 `cfs_frame.check_units` refuses a cfg whose span/eave/apex/spacing look like inches, and
 `custom_build` is refused on this path (a cfg without `span_ft` and without `lines_x` goes to the
 HOT-ROLLED engine3d instead — wrong for CFS).
+**Purlins and girts that run continuously load the frame with their REACTIONS, not with load x spacing.** Declare
+`purlin_line`, `girt_line` and `n_frames` (or `bays_ft`); `secondary_lines` analyses the lines, takes the larger of
+constant stiffness and both sections acting over the laps, and applies the largest reaction of all frames (in most
+buildings the first interior frame, about 1.1 to 1.25 times the tributary width). Partial loading along the line covers
+balanced snow (ASCE 7-22 7.5.1) and roof live load reduced below 20 psf (4.3.3.1). Dead load that resists uplift counts
+with the smallest reaction. To design a frame group on its own, run it with `frame_position`. When an input is missing
+the engine uses the upper bound (up to 1.31) and writes a notice into the package and the report: declare the line, do
+not leave the notice in a finished design. Write "simple" ONLY for members that really end at every frame. The factors
+are in `res["secondary_lines"]` and `pkg["secondary_lines"]`; your own hand checks of the frame use the same reactions.
 ```python
 cfg = dict(
   structure_kind="portal",        # "canopy", "portal_singlechannel", "component" (Tier-0 component job)
   analysis_fidelity=1, direct_analysis=True,        # S100 C1.1: 0.90*tau_b EA/EI, Ni = Yi/240, P-Delta
   span_ft=60.0, eave_ft=20.0, apex_ft=26.0,         # apex = ridge height above the base (FEET)
-  spacing_ft=25.0,                                  # frame spacing = load tributary
+  spacing_ft=25.0,                                  # frame spacing = tributary width
   purlin_spacing_ft=5.0, girt_spacing_ft=6.0,       # brace/load stations
+  n_frames=9,                                       # or bays_ft=[25, 25, 20, ...]
+  purlin_line=dict(section="800Z250-68", lap_ft=1.5),   # line over the frames: designator, or dict(end=, interior=),
+  girt_line=dict(section="800Z250-54", lap_ft=1.0),     # or one per bay; lap beyond the frame on EACH side; or "simple"
+  frame_position=None,                              # "first_interior" | "interior" | "end" | number; None = governing
   col_section="4x800S250-97", raf_section="2x800S250-97",   # "2x|4x|6x|8x<des>" back-to-back n-ply,
                                                     # "<des>/box" toe-to-toe, "HSS12X12X5/8", "800Z250-68"
   base="pinned",                                    # or "fixed"
@@ -793,7 +830,14 @@ drift table also reports θ (ASCE 7-22 12.8.7; θ > θmax fails the gate via `st
 A line ABSENT at a story (breezeway, split level, roof step) has an EMPTY segment list there:
 its shear is transferred to the present neighbours (lever rule, `transfers`, Ω0 per 12.3.3.4);
 a line bearing on a stepped foundation declares `WallLine(..., base_story=k)`; a split-level
-diaphragm takes `diaphragm_extent_ft={("X", 1): (lo, hi)}`; per-level weights
+diaphragm takes `diaphragm_extent_ft={("X", 1): (lo, hi)}`. The wind screen follows the same load path
+(equilibrium; no clause of the standards covers it). Walls of ONE line (same `pos_ft`) on foundations at
+different levels are entered as separate `WallLine`s with their own `base_story`. They share the shear by
+EQUAL DISPLACEMENT at the levels they have in common: that is the mechanics, and a wall on a high stem wall
+takes more than its length. The split by length is only a second bound. The engine designs each wall for the
+larger of the two and prints both (`mixed_base_lines`, seismic and every wind case). No standard gives a rule
+for this, so state it as an analysis choice, never as a citation. The shares follow the wall stiffness: declare
+the selected schedule in `wall_props` before you use them. Per-level weights
 `level_weights_kip` / `area_sf_by_level` / `roof_area_sf_by_level`.
 STRAP-braced lines: the hold-down seed also carries `T_bay_seed_kip` — overturning concentrates
 at BAY ends, so design anchorage from the per-bay value plus the Ry·Fy·Ag amplification, never

@@ -11,8 +11,9 @@ job, derived from the AISI S100 RAG and cited.
 Designators: SFIA/SSMA style, e.g. "600S162-54" = 6.00 in deep Stud with 1.625 in flanges,
 54 mil (0.0566 in) design thickness. Styles: S (stud/joist, lipped), T (track, unlipped),
 U (channel, unlipped), Z (lipped Z, same field layout, e.g. "800Z250-68": equal flanges,
-lips sloped at Z_LIP_ANGLE_DEG -- a STATED geometry assumption, verify against the
-manufacturer), and cold-formed HSS ("HSS12X12X5/8", A500 design t = 0.93 t_nom unless
+lips sloping OUTWARD, away from the web, at Z_LIP_ANGLE_DEG from the flange plane -- the angle
+and the lip length are STATED geometry assumptions, verify against the manufacturer), and
+cold-formed HSS ("HSS12X12X5/8", A500 design t = 0.93 t_nom unless
 the caller passes hss_spec="A1085"). SFIA "F" furring HATS are NOT modelled (they used to
 be silently treated as C channels) -- parse_designator raises KeyError for them.
 Built-ups: built_up(name, n, arrangement) for n plies back-to-back (n/2 pairs) or boxed
@@ -28,7 +29,8 @@ deviation. Gross within 2%, effective within 5% before Stage 2 wiring.
 Stated geometric assumptions (checked by the validation gate):
 - inside bend radius r_in = 1.5*t unless overridden (SFIA uses per-mil radii; close, not exact)
 - corner regions are treated as fully effective in EWM computations
-- lip edge stiffener modeled as a simple flat of the standard SFIA length for the flange width
+- lip edge stiffener modeled as a simple flat of the standard SFIA length for the flange width,
+  measured along the lip from its tip to the sharp outside corner (S100 App. 1 Figure 1.3-1, D)
 - flange compressive stress taken at the extreme fiber (conservative) in bending EWM
 
 Units: inch, ksi throughout. E = 29,500 ksi per AISI (NOT the hot-rolled 29,000).
@@ -54,7 +56,11 @@ LIP_BY_FLANGE = {125: 0.188, 137: 0.375, 162: 0.500, 200: 0.625, 250: 0.625,
                  300: 0.625, 350: 1.000}   # per SFIA guide p.8 (S350 lip is 1", NOT 5/8")
 
 
-Z_LIP_ANGLE_DEG = 50.0      # Z-section lip slope from the flange plane (stated assumption)
+# Z-section lip slope (stated assumption): the S100 angle theta, i.e. the turn from the flange plane
+# EXTENDED BEYOND THE FLANGE TIP to the lip. A rolled zee has its lips pointing away from the web
+# ("outward"), which lets the sections nest; a C lip turns 90 degrees.
+Z_LIP_ANGLE_DEG = 50.0
+Z_LIP_DIRECTION = "outward"
 
 
 def is_hss(name):
@@ -111,7 +117,31 @@ def parse_designator(name):
     out = dict(depth=depth, flange=flange, lip=lip, t=MIL_T[mil], style=style, mil=mil)
     if style == "Z":
         out["lip_angle_deg"] = Z_LIP_ANGLE_DEG
+        out["lip_direction"] = Z_LIP_DIRECTION
     return out
+
+
+def lip_turn_deg(g):
+    """Angle (degrees) through which the sheet turns from the flange to the lip: 90 for a C lip,
+    theta for a zee lip that slopes outward, 180 - theta for one turned back toward the web.
+    g is a dict from parse_designator() or gross_props()."""
+    if g.get("style") != "Z":
+        return 90.0
+    th = float(g.get("lip_angle_deg", Z_LIP_ANGLE_DEG))
+    d = str(g.get("lip_direction") or Z_LIP_DIRECTION).strip().lower()
+    if d not in ("outward", "inward"):
+        raise ValueError("lip_direction must be 'outward' or 'inward' (got %r)" % (d,))
+    return th if d == "outward" else 180.0 - th
+
+
+def lip_profile_fields(name_or_geom):
+    """The lip of a section in the convention of the physical BIM profile, dict(lip_angle_deg,
+    lip_inside): there the angle is the one BETWEEN flange and lip on the web side, so a zee lip
+    that slopes outward at theta = 50 is 130 degrees and not inside. Do not hand the engine's own
+    lip_angle_deg to a profile: 50 would be drawn as a lip turned back toward the web."""
+    g = parse_designator(name_or_geom) if isinstance(name_or_geom, str) else name_or_geom
+    turn = lip_turn_deg(g)
+    return dict(lip_angle_deg=180.0 - turn, lip_inside=turn >= 90.0)
 
 
 # ---------------- midline geometry (polyline with facetted corners) ----------------
@@ -256,18 +286,32 @@ def _fillet_polyline(verts, R, n=8):
     return ded
 
 
-def lipped_z_midline(depth, flange, lip, t, r_in, lip_angle_deg=Z_LIP_ANGLE_DEG):
+def _lipped_flange_midline(flange, lip, t, turn_deg):
+    """Mid-line lengths (b, d) of a flange and its lip, both measured to the sharp corner. The
+    nominal sizes run to the sharp OUTSIDE corner; for a bend of any angle the mid-line corner lies
+    (t/2) tan(turn/2) inside it along either leg (90 degrees: flange - t and lip - t/2)."""
+    k = t / 2.0 * math.tan(math.radians(turn_deg) / 2.0)
+    return flange - t / 2.0 - k, max(lip - k, 0.0)
+
+
+def lipped_z_midline(depth, flange, lip, t, r_in, lip_angle_deg=Z_LIP_ANGLE_DEG,
+                     lip_direction=Z_LIP_DIRECTION):
     """Point-symmetric lipped Z midline (equal flanges): web on the y axis, top flange to +x,
-    bottom flange to -x, lips sloped lip_angle_deg from the flange plane, turned back toward
-    the web. lip = overall lip length along the lip (stated assumption)."""
+    bottom flange to -x, points ordered from the bottom lip tip to the top lip tip.
+    lip_angle_deg = theta, from the flange plane extended beyond the flange tip to the lip.
+    lip_direction 'outward' (default) = lips sloping away from the web, as rolled and as S100
+    App. 2 Table 2.3.3-1 draws them; 'inward' = lips turned back toward the web.
+    lip = overall lip length along the lip to the sharp outside corner (stated assumption)."""
     R = r_in + t / 2.0
     h2 = depth / 2.0 - t / 2.0
-    bf = flange - t
-    th = math.radians(lip_angle_deg)
-    Lm = max(lip - t / 2.0, 0.0)
-    top_tip = (bf, h2)
-    top_lip = (bf - Lm * math.cos(th), h2 - Lm * math.sin(th))
-    verts = [(-top_lip[0], -top_lip[1]), (-bf, -h2), (0.0, -h2), (0.0, h2), top_tip, top_lip]
+    if lip <= 0:                                       # free flange tip: the out-to-out edge
+        bf = flange - t / 2.0
+        return _fillet_polyline([(-bf, -h2), (0.0, -h2), (0.0, h2), (bf, h2)], R)
+    turn = lip_turn_deg(dict(style="Z", lip_angle_deg=lip_angle_deg, lip_direction=lip_direction))
+    bf, Lm = _lipped_flange_midline(flange, lip, t, turn)
+    a = math.radians(turn)
+    top_lip = (bf + Lm * math.cos(a), h2 - Lm * math.sin(a))
+    verts = [(-top_lip[0], -top_lip[1]), (-bf, -h2), (0.0, -h2), (0.0, h2), (bf, h2), top_lip]
     if Lm <= 0:
         verts = verts[1:-1]
     return _fillet_polyline(verts, R)
@@ -312,6 +356,9 @@ def applicability_warnings(p):
     lim = 90.0 if p.get("lip", 0.0) > 0 else 60.0
     if wt > lim:
         w.append("flange w/t = %.0f > %.0f (S100 Table B4.1-1)" % (wt, lim))
+    if p["style"] == "Z" and p.get("lip", 0.0) > 0 and not 40.0 <= lip_turn_deg(p) <= 140.0:
+        w.append("lip angle %.0f deg outside 40 to 140 deg (S100 App. 1 Table 1.3-1): the plate "
+                 "coefficient of the edge-stiffened flange does not apply" % lip_turn_deg(p))
     return w
 
 
@@ -387,8 +434,8 @@ def gross_props(name_or_geom, r_in=None):
         return _hss_gross(g, g.get("Fy"))
     if g["style"] in ("T", "U"):
         g = dict(g, lip=0.0)
-    if r_in is None:
-        r_in = RADIUS_BY_MIL.get(g.get("mil"), 1.5 * g["t"])   # SFIA per-mil design radius
+    if r_in is None:                           # a geometry dict may state its own inside radius
+        r_in = g.get("r_in") or RADIUS_BY_MIL.get(g.get("mil"), 1.5 * g["t"])   # SFIA per-mil design radius
     if g["style"] == "T":
         # SFIA note: track web depth = NOMINAL stud width + 2t + bend radius (track fits OVER
         # the stud) -- the designator's depth code is the stud it mates with, not its own web.
@@ -396,7 +443,8 @@ def gross_props(name_or_geom, r_in=None):
     t = g["t"]
     if g["style"] == "Z":
         pts = lipped_z_midline(g["depth"], g["flange"], g["lip"], t, r_in,
-                               g.get("lip_angle_deg", Z_LIP_ANGLE_DEG))
+                               g.get("lip_angle_deg", Z_LIP_ANGLE_DEG),
+                               g.get("lip_direction", Z_LIP_DIRECTION))
     else:
         pts = lipped_c_midline(g["depth"], g["flange"], g["lip"], t, r_in=r_in)
     A, xc, yc, Ix, Iy, Ixy, J = _chain_props(pts, t)
@@ -415,13 +463,19 @@ def gross_props(name_or_geom, r_in=None):
                  flange=g["flange"] - 2 * (R + t / 2.0) if g["lip"] > 0
                         else g["flange"] - (R + t / 2.0),
                  lip=max(g["lip"] - (R + t / 2.0), 0.0))
+    if g["style"] == "Z" and g["lip"] > 0:     # sloped lip: tangent length = outside radius x tan(turn/2)
+        tl = (R + t / 2.0) * math.tan(math.radians(lip_turn_deg(g)) / 2.0)
+        flats.update(flange=g["flange"] - (R + t / 2.0) - tl, lip=max(g["lip"] - tl, 0.0))
     nm = name_or_geom if isinstance(name_or_geom, str) else None
     out = dict(A=A, Ix=Ix, Iy=Iy, rx=math.sqrt(Ix / A), ry=math.sqrt(Iy / A), J=J, Cw=Cw,
                xbar=xc, x0=xs, m=max(abs(xs) - xc, 0.0) if g["style"] != "Z" else 0.0,
                Ixy=Ixy, depth=g["depth"], flange=g["flange"], lip=g["lip"],
                t=t, style=g["style"], mil=g.get("mil"),
                Fy=default_Fy(nm, g.get("mil")) if nm else FY_BY_MIL.get(g.get("mil"), 50.0),
-               flats=flats, lip_angle_deg=g.get("lip_angle_deg", 90.0), r_in=r_in)
+               flats=flats, r_in=r_in,
+               lip_angle_deg=g.get("lip_angle_deg", Z_LIP_ANGLE_DEG if g["style"] == "Z" else 90.0))
+    if g["lip"] > 0:
+        out["lip_direction"] = (g.get("lip_direction", Z_LIP_DIRECTION) if g["style"] == "Z" else "inward")
     if g["style"] == "Z":
         th = 0.5 * math.atan2(-2.0 * Ixy, Ix - Iy)
         c2, s2 = math.cos(2 * th), math.sin(2 * th)
@@ -605,6 +659,19 @@ def effective_Ix(name, f, n_iter=4):
         return _hss_effective_Ix(p, f, n_iter)
     t, fl, d = p["t"], p["flats"], p["depth"]
     lip_dy = p["lip"] * math.sin(math.radians(p.get("lip_angle_deg", 90.0)))
+    sloped = p["style"] == "Z" and p["lip"] > 0
+
+    def lip_hole(ds, loss):
+        """Height above mid-depth and own inertia factor (length x value) of the ineffective part of
+        the compression lip. C-sections: middle of the lip. Sloped lip: the lost length lies at the
+        tip, beyond the corner and the effective length ds."""
+        if not sloped:
+            return d / 2.0 - lip_dy / 2.0, 0.0
+        a, ro = math.radians(lip_turn_deg(p)), p["r_in"] + t
+        y0 = d / 2.0 - ro * (1.0 - math.cos(a)) - t / 2.0 * math.cos(a)      # start of the lip flat
+        return y0 - (ds + loss / 2.0) * math.sin(a), (loss * math.sin(a)) ** 2 / 12.0
+
+    y_lip, i_lip = lip_hole(0.0, 0.0)
     h = fl["web"]                                      # web flat
     y_top_flat = h / 2.0                               # web flat spans +/- h/2 about mid-depth
     ycg = 0.0                                          # from mid-depth, +up; symmetric start
@@ -616,6 +683,7 @@ def effective_Ix(name, f, n_iter=4):
                                                  D_out=p["lip"],
                                                  theta_deg=p.get("lip_angle_deg", 90.0))
             lip_loss = (fl["lip"] - ds)
+            y_lip, i_lip = lip_hole(ds, lip_loss)
         else:
             b_fl = eff_width(fl["flange"], t, f, 0.43); lip_loss = 0.0
         fl_loss = fl["flange"] - b_fl
@@ -633,7 +701,7 @@ def effective_Ix(name, f, n_iter=4):
         A_eff = p["A"] - t * (fl_loss + 2 * 0.0) - t * lip_loss * 1.0 - t * web_loss
         # NOTE: only ONE flange & its lip are in compression; the tension side is fully effective
         Sy_loss = (t * fl_loss) * (d / 2.0 - t / 2.0) \
-                + (t * lip_loss) * (d / 2.0 - lip_dy / 2.0) \
+                + (t * lip_loss) * y_lip \
                 + (t * web_loss) * ((seg_top + seg_bot) / 2.0)
         A_eff = p["A"] - t * (fl_loss + lip_loss + web_loss)
         ycg_new = (0.0 * p["A"] - Sy_loss) / A_eff     # gross centroid at 0 (symmetric section)
@@ -643,7 +711,7 @@ def effective_Ix(name, f, n_iter=4):
     # Ixe: gross Ix minus removed-segment contributions, then parallel-axis to the new NA
     Ix0 = p["Ix"]
     dIx = (t * fl_loss) * (d / 2.0 - t / 2.0) ** 2 \
-        + (t * lip_loss) * ((d / 2.0 - lip_dy / 2.0) ** 2 + 0.0) \
+        + (t * lip_loss) * (y_lip ** 2 + i_lip) \
         + (t * web_loss) * (((seg_top + seg_bot) / 2.0) ** 2 + web_loss ** 2 / 12.0)
     A_eff = p["A"] - t * (fl_loss + lip_loss + web_loss)
     Ixe = Ix0 - dIx - 0.0

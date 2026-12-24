@@ -370,6 +370,9 @@ SPECS = [
 
 
 # ---------------------------------------------------------------- portal specs (P01-P06)
+PLINE = dict(section="800Z250-68", lap_ft=1.5)         # purlin and girt line of the portal reference models
+
+
 def _pcfg(s):
     """Portal spec -> cfs_frame cfg (single-gable models; P02 builds its own frame)."""
     c = dict(span_ft=s["span"], eave_ft=s["eave"], apex_ft=s["apex"],
@@ -383,7 +386,8 @@ def _pcfg(s):
                        W_frame_kip=None),     # Table 12.2-1 H; W per 12.7.2 by the engine
              pattern_snow=s.get("snow_pg", 0.0) > 0,
              structure_kind=s.get("structure_kind"),
-             analysis_fidelity=s.get("tier", 1), direct_analysis=True)
+             analysis_fidelity=s.get("tier", 1), direct_analysis=True,
+             purlin_line=dict(PLINE), girt_line=dict(PLINE), bays_ft=[s["spacing"]] * 5)
     if "wind_pressures_psf" in s:
         c["wind_pressures_psf"] = dict(s["wind_pressures_psf"])
     if s.get("drift_tolerant_finishes") is not None:
@@ -402,6 +406,7 @@ def _pcfg_code(s):
     return f"""import cfs_frame as CF
 cfg = dict(span_ft={s['span']}, eave_ft={s['eave']}, apex_ft={s['apex']}, spacing_ft={s['spacing']},
   purlin_spacing_ft={s.get('purlin', 5.0)}, girt_spacing_ft={s.get('girt', 6.0)},
+  purlin_line={PLINE!r}, girt_line={PLINE!r}, bays_ft={[s['spacing']] * 5!r},   # the frame takes the line REACTIONS
   col_section="{s['col']}", raf_section="{s['raf']}", base="{s.get('base', 'pinned')}",
   D_roof={s['D_roof']}, Lr={s.get('Lr', 20.0)}, snow_pg={s.get('snow_pg', 0.0)},          # psf
   wind=dict(V={s['V_mph']}, exposure="{s.get('exp', 'C')}", enclosed={s.get('enclosed', True)}),
@@ -427,7 +432,7 @@ def gates_portal(s, cfg, res):
         Ry = sum(r[1] for r in d14["reactions_kip"].values())
         raf_len = 2.0 * ((cfg["span_ft"] / 2.0) ** 2 +
                          (cfg["apex_ft"] - cfg["eave_ft"]) ** 2) ** 0.5
-        Wd = 1.4 * (cfg["D_roof"] * cfg["spacing_ft"] * raf_len / 1000.0 +
+        Wd = 1.4 * (cfg["D_roof"] * cfg["spacing_ft"] * res["secondary_lines"]["factors"]["roof"] * raf_len / 1000.0 +
                     res.get("frame_self_weight_kip", 0.0))       # D includes self-weight
         if abs(Ry - Wd) / Wd > 0.02:
             probs.append("1.4D reactions %.2f != %.2f dead" % (Ry, Wd))

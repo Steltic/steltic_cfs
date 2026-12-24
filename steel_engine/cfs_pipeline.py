@@ -413,11 +413,11 @@ def wind_story_forces(cfg, direction, detail=False):
     return forces, basis
 
 
-def _wind_line_tribs(lines, B, overrides=None):
+def _wind_line_tribs(lines, B, overrides=None, lo0=0.0):
     """Face-width tributary intervals for wind on a flexible diaphragm (ASCE 7-22 27.3.1 /
     Fig. 27.3-8: wind acts on the projected face; a flexible diaphragm delivers it by face
     width). Independent of the SEISMIC trib_scale (mass tributaries) and with NO 5% shift.
-    Returns {position: (lo, hi, [lines])}; overrides = {line_name: width_ft} rescales the
+    The face runs from lo0 to B. Returns {position: (lo, hi, [lines])}; overrides = {line_name: width_ft} rescales the
     interval width of single-line positions (irregular plans -- state it)."""
     groups = {}
     for ln in sorted(lines, key=lambda l: l.pos):
@@ -425,7 +425,7 @@ def _wind_line_tribs(lines, B, overrides=None):
     order = sorted(groups)
     out = {}
     for i, x in enumerate(order):
-        lo = 0.0 if i == 0 else (order[i - 1] + x) / 2.0
+        lo = lo0 if i == 0 else (order[i - 1] + x) / 2.0
         hi = B if i == len(order) - 1 else (x + order[i + 1]) / 2.0
         out[x] = (lo, hi, groups[x])
     return out
@@ -448,9 +448,33 @@ def _block_load(lo, hi, B, case, sign):
     return ((0.75 + 0.45 * s) * a + (0.75 - 0.45 * s) * b) / B
 
 
+def _wind_shares(lines, B, case, sign, ext, ovr):
+    """Function story -> {line: (share, share)} of the level wind force of one load case, for wall_line.distribute:
+    face-width intervals of the lines that EXIST at the story and lie inside the extent of its diaphragm, walls of
+    one line split by length. The shares of a level add up to 1; the 0.75 of Case 2 is in the force."""
+    def shares(k):
+        lo, hi = ext.get(k, (0.0, float(B)))
+        act = [ln for ln in lines if ln.present(k) and lo - 1e-6 <= ln.pos <= hi + 1e-6]
+        out = {}
+        for x, (a, b, grp) in _wind_line_tribs(act, hi, lo0=lo).items():
+            f = _block_load(a - lo, b - lo, hi - lo, case, sign)
+            if len(grp) == 1 and grp[0].name in ovr and b > a:
+                f *= float(ovr[grp[0].name]) / (b - a)
+            tot = sum(ln.length(k) for ln in grp)
+            for ln in grp:
+                out[ln.name] = f * ln.length(k) / tot
+        s = sum(out.values())
+        return {n: (f / s, f / s) for n, f in out.items()} if s > 0 else None
+    return shares
+
+
 def wind_line_screen(cfg, res=None):
     """Per-direction wind distribution with WIND tributaries (face width, no seismic
     trib_scale, no 5% shift) and the Fig. 27.3-8 Case 1 + Case 2 (+/- e) envelope.
+    Load path and equilibrium as for the seismic forces (wall_line.distribute): a level force goes only to lines that
+    exist at that story and lie inside the diaphragm extent, the shear of a line that stops is transferred to its
+    neighbours, a line with base_story takes its shear to its own foundation, and walls of one line on foundations at
+    different levels are designed for the larger of the equal-displacement and the length share.
     Returns {dirn: dict(lines={line: dict(v_plf, T_base_kip, case_by_story)}, basis)} or None."""
     if not cfg.get("wind"):
         return None
@@ -459,31 +483,17 @@ def wind_line_screen(cfg, res=None):
     for dirn, lines, B in (("X", cfg["lines_x"], cfg["plan_ft"][1]),
                            ("Y", cfg["lines_y"], cfg["plan_ft"][0])):
         wf, basis = wind_story_forces(cfg, dirn)
-        tribs = _wind_line_tribs(lines, B)
         cases = (("1", 1, "+"), ("2+", 2, "+"), ("2-", 2, "-"))
-        Fline = {c[0]: {k: {} for k in wf} for c in cases}
-        scaled = []
-        for x, (lo, hi, grp) in tribs.items():
-            for cname, case, sgn in cases:
-                frac = _block_load(lo, hi, B, case, sgn)
-                if len(grp) == 1 and grp[0].name in ovr:
-                    nat = (hi - lo) / B
-                    frac = frac / nat * float(ovr[grp[0].name]) / B if nat > 0 else frac
-                for k, F in wf.items():
-                    Ls = [max(ln.length(k), 0.0) for ln in grp]
-                    tot = sum(Ls)
-                    for ln, Lw in zip(grp, Ls):
-                        fr = (Lw / tot) if tot > 0 else 1.0 / len(grp)
-                        Fline[cname][k][ln.name] = F * frac * fr
-        if ovr:
-            # renormalize Case 1 so the overridden widths still carry the whole story force
-            for cname in Fline:
-                for k, F in wf.items():
-                    tot = sum(Fline[cname][k].values())
-                    tgt = F * (1.0 if cname == "1" else 0.75)
-                    if tot > 0:
-                        for nm in Fline[cname][k]:
-                            Fline[cname][k][nm] *= tgt / tot
+        ext = {int(kk[1]): vv for kk, vv in (cfg.get("diaphragm_extent_ft") or {}).items()
+               if isinstance(kk, (tuple, list)) and len(kk) == 2 and str(kk[0]) == dirn}
+        dists, mixed, scaled = {}, {}, []
+        for cname, case, sgn in cases:
+            f = 1.0 if case == 1 else 0.75
+            dd = WL.distribute({k: F * f for k, F in wf.items()}, lines, B, extent_by_story=ext,
+                               shares=_wind_shares(lines, B, case, sgn, ext, ovr))
+            dists[cname], recs, _n = CE.share_mixed_bases(cfg, lines, dd)
+            if recs:
+                mixed[cname] = recs
         for ln in lines:
             if abs(getattr(ln, "trib_scale", 1.0) - 1.0) > 1e-9:
                 scaled.append(ln.name)
@@ -492,16 +502,13 @@ def wind_line_screen(cfg, res=None):
         for ln in lines:
             v_env, case_by, T_env = {}, {}, 0.0
             for cname, _c, _s in cases:
-                Vc = 0.0
                 for k in sorted(wf, reverse=True):
-                    Vc += Fline[cname][k][ln.name]
                     L = ln.length(k)
-                    v = (Vc * 1000.0 / L) if L > 0 else None
+                    v = (dists[cname][k][ln.name]["V_story_shifted"] * 1000.0 / L) if L > 0 else None
                     if v is not None and (k not in v_env or v > v_env[k]):
                         v_env[k], case_by[k] = round(v, 0), cname
-                distl = {k: {ln.name: dict(V_shifted=Fline[cname][k][ln.name])} for k in wf}
-                ot = WL.overturning_stack(ln, distl, hts)
-                T_env = max(T_env, ot[min(ot)]["T_kip"])
+                ot = WL.overturning_stack(ln, dists[cname], hts)
+                T_env = max(T_env, ot[min(ot)]["T_kip"] if ot else 0.0)
             d[ln.name] = dict(v_plf=v_env, T_base_kip=round(T_env, 1), case_by_story=case_by)
         basis = dict(basis, distribution=(
             "WIND tributaries by projected FACE WIDTH (27.3.1 / Fig. 27.3-8), independent of "
@@ -519,7 +526,14 @@ def wind_line_screen(cfg, res=None):
                                         "face-width tributaries instead (CFS-10); give "
                                         "cfg['wind']['trib_width_ft'] where the face width "
                                         "differs from the line spacing" % scaled)
+        if any(not ln.present(k) for ln in lines for k in wf) or ext:
+            basis["load_path_note"] = (
+                "load path and equilibrium: every level force goes to the lines that exist at that story, inside the "
+                "extent of its diaphragm; the shear of a line that stops passes to the neighbouring lines at that "
+                "level, and a line with its own stepped foundation takes its shear there")
         out[dirn] = dict(lines=d, basis=basis)
+        if mixed:
+            out[dirn]["mixed_base_lines"] = mixed
     return out
 
 
@@ -1059,6 +1073,9 @@ def build_package(name, cfg, res):
                                  % (dd.get("diaphragm", "flexible"), rho_d),
                     sheathing=None, fastener_schedule=None,       # AGENT (S400 table, cited)
                     limit_state=None, cited=None, capacity=None, DC=None)
+                if any(lname in m["lines"] for m in dd.get("mixed_base_lines") or []):
+                    slot["demand_basis"] += ("; walls of one line on foundations at different levels: larger of the "
+                                             "equal-displacement share and the length share (mixed_base_lines)")
                 if lsysname != sysname:
                     slot["system"] = lsysname
                 if Ca and Ca.get(k):
@@ -1242,6 +1259,12 @@ def build_package(name, cfg, res):
             pkg.setdefault("stability_flags", []).extend(dd["stability_flags"])
         if dd.get("stability_warnings"):
             pkg.setdefault("stability_warnings", []).extend(dd["stability_warnings"])
+        w_mixed = (wind[dirn].get("mixed_base_lines") or {}) if wind else {}
+        for i, m in enumerate(dd.get("mixed_base_lines") or []):
+            rec = dict(m, direction=dirn, note="shears without rho")
+            if w_mixed:
+                rec["wind_by_case"] = {c: r[i]["by_story"] for c, r in w_mixed.items()}
+            pkg.setdefault("mixed_base_lines", []).append(rec)
         for t in dd.get("transfers") or []:
             pkg.setdefault("discontinuity_transfers", []).append(dict(
                 t, direction=dirn, id="transfer-%s-%s-L%d" % (dirn, t["line"], t["story"]),
@@ -1380,6 +1403,8 @@ def build_portal_package(name, cfg, res):
                schedules=[], drift_table=[],
                preflight_warnings=res.get("preflight_warnings", []),
                wind_basis=res.get("wind_basis", {}), notes=list(res.get("notes", [])))
+    if res.get("secondary_lines"):
+        pkg["secondary_lines"] = res["secondary_lines"]
     da = res.get("direct_analysis") or {}
     pkg["analysis_basis"] = dict(
         tier=cfg.get("analysis_fidelity", 1),
@@ -1596,7 +1621,8 @@ def design_and_report(name, cfg, outdir=None, do_report=True):
         import cfs_frame as CF
         # first-order (pdelta=False): the surrogate skeleton is not a design model and a
         # second-order solve of an arbitrary shell can be sway-unstable (garbage envelopes)
-        cfgc = dict(cfg, base="fixed", structure_kind="portal", pdelta=False)
+        cfgc = dict(dict(purlin_line="simple", girt_line="simple"), **cfg)     # outline only: plain tributary loads
+        cfgc.update(base="fixed", structure_kind="portal", pdelta=False)
         res = CF.run(cfgc)
         p, pkg = write_portal_package(name, cfgc, res, ddir)
         pkg["component_mode"] = (

@@ -140,6 +140,23 @@ def _independent_story_shears(lines, Fx, dim, ext):
     return V, transferred, notes
 
 
+def _mixed_base_flags(dirn, m, Vind, shift, tol):
+    """Equilibrium of the equal-displacement shears of one line whose walls stand on foundations at different levels:
+    at every story the shears of its walls plus what already went to a higher foundation equal the force that entered
+    the line above, taken from the independent recomputation."""
+    flags, base = [], m["founded_at_story"]
+    for k in sorted(m["by_story"], key=int):
+        def total(v):
+            return sum(v(n, int(k)) if base[n] <= int(k) else v(n, base[n]) for n in m["lines"])
+        eq = total(lambda n, j: (m["by_story"].get(j) or m["by_story"].get(str(j)) or {}).get(n, {})
+                   .get("equal_displacement_share_kip", 0.0))
+        ind = total(lambda n, j: Vind[n].get(j, 0.0))
+        if ind > 1e-9 and not (1.0 - tol <= eq / ind <= 1.0 + shift + tol):
+            flags.append("independent tributary: %s walls %s story %s: the equal-displacement shears add up to %.1f kip, "
+                         "the force in the line is %.1f kip" % (dirn, ", ".join(m["lines"]), k, eq, ind))
+    return flags
+
+
 def independent_tributary(cfg, res, tol=0.05, shift=0.05):
     """Returns dict(method, by_direction={dir: {line: {story: dict(V_engine, V_independent,
     ratio)}}}, flags=[...]). Only meaningful (and only flagged) on FLEXIBLE diaphragms -- the
@@ -159,6 +176,9 @@ def independent_tributary(cfg, res, tol=0.05, shift=0.05):
             continue
         Fx = ((res.get("elf_by_dir") or {}).get(dirn) or res["elf"])["Fx"]
         flexible = dd.get("diaphragm", "flexible") == "flexible"
+        # walls of one line on foundations at different levels: designed for the larger of two shares, so the design
+        # shears do not add up; the equal-displacement solution is checked for equilibrium, the design as a bound
+        mixed = {n: m for m in (dd.get("mixed_base_lines") or []) for n in m["lines"]} if flexible else {}
         order, gs = _positions(lines)
         Vind_all, _tr, _notes = _independent_story_shears(lines, Fx, dim, _ext_for(cfg, dirn))
         tab = {}
@@ -173,6 +193,12 @@ def independent_tributary(cfg, res, tol=0.05, shift=0.05):
                 tab[ln.name][k] = dict(V_engine=round(Ve, 2), V_independent=round(Vind, 2),
                                        ratio=round(ratio, 3) if ratio is not None else None)
                 if not flexible:
+                    continue
+                if ln.name in mixed and ln.length(k) > 0:
+                    if Ve < Vind * (1.0 - tol):
+                        out["flags"].append(
+                            "independent tributary: %s line %s story %d: engine %.1f kip is below the length share "
+                            "%.1f kip of a line on foundations at different levels" % (dirn, ln.name, k, Ve, Vind))
                     continue
                 if ln.length(k) <= 0 and Ve > 1e-6:
                     out["flags"].append(
@@ -196,6 +222,8 @@ def independent_tributary(cfg, res, tol=0.05, shift=0.05):
                     out["flags"].append(
                         "independent tributary: %s line %s story %d carries %.1f kip but has "
                         "zero independent tributary" % (dirn, ln.name, k, Ve))
+        for m in {id(m): m for m in mixed.values()}.values():
+            out["flags"] += _mixed_base_flags(dirn, m, Vind_all, shift, tol)
         out["by_direction"][dirn] = tab
     return out
 
