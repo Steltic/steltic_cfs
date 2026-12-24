@@ -538,35 +538,174 @@ calculates a capacity or reads a selection out of prose; a missing selection rai
   (an interrupted wall whose upper chords and rods pass through), `uplift_tie` (a strap on every
   stud), `top_drop_in` (panel under a beam), and top-level `post_lines` (box posts on base plates
   with one beam per bay on post caps, the beams acting as joist supports `PL:<id>/<bay>`).
+  With a set-out the same kind gives the detailed model: see "Detailed wall model from a set-out".
 * `kind: "portal"` (`cfs_physical_portal.PortalModel`): frames taken member by member from the
   analysed planar frame (`bim_adapter.portal`), brackets, bases, purlins, girts, flange braces,
-  strap bracing by column line, struts and hanger posts. `frame` has four forms:
-  * built-up channel packs with gusset brackets and pinned cleat bases (default);
+  straps, end walls, side doors, struts and hanger posts. `frame` has four forms:
+  * built-up channel packs with one gusset per pair and pinned cleat bases (default), see
+    "Portal buildings of channel packs";
   * `frame.existing`: an existing shell shown as context members with delegated joints
     (component designs);
   * `frame.canopy`: toe-to-toe box columns with batten plates on fixed bases, one continuous
-    rafter over welded head plates, knee braces, purlin overhangs;
+    rafter over welded head plates, knee braces, purlin overhangs (`portal_canopy`);
   * `frame.sbmf`: cold-formed steel special bolted moment frames (AISI S400 E4), see below.
 
 Every unlinked design record needs a `record_dispositions` entry (`not_applicable`,
 `delegated` with an interface, or `covered_by_assembly` with entity ids); the builder adds the
 ones it can derive and leaves the rest to the engineer.
 
+### Numbers of repeated details
+
+Number, rows, spacing and plate sizes of a repeated detail come from the selections or from the
+design record, never from the builder. `physical_design.details.<name>` holds them:
+
+```json
+"details": {"joist_bearing": {"record": "connections/bearing", "stations_in": [0.85, 2.35]}}
+```
+
+* A storey, line or opening may state its own values; they go before the building-wide ones.
+* The design record named by `record` may carry the same numbers in its own `detail` object. A record
+  that covers several details holds one entry per detail name:
+  `"detail": {"edge_ply": {"rows": 2, "spacing_in": 6.0}, "tie": {"spacing_in": 12.0}}`. Where
+  selection and record both state a number they must agree, otherwise the build stops and names both.
+  Write the numbers into the record: a selection that differs from the text of its record is not found.
+* All missing numbers of a job are listed in one message, each with its detail and record.
+* Actual spacings are equal steps that are never wider than the recorded spacing.
+
+Needed by the wall model without a set-out:
+
+| Where | Fields |
+|---|---|
+| `chord.tie` (chord pack of two or more plies with `stitch_record`) | `t_in`, `height_in`, `per_ply`, `pitch_in`, `spacing_in`, `clear_ends_in`: plates on both faces, because plies that stand toe to toe have no common steel |
+| `chord.stitch` (optional) | `rows`, `gauge_in`, `spacing_in`, `end_in`: screws through the webs that touch |
+| `strap` | `first_in`, `pitch_in`, `gauge_in`, `chord_pitch_in`, `track_pitch_in`, `gusset.size_in` |
+| `sheathing`, storey higher than 102 in. | `sheet_height_in`; for a horizontal joint also `blocking` {`width_in`, `t_in`, `material`} |
+| `openings[].clip_screws`, `details.header_clip` | number in each leg pair; `t_in`, `leg_in`, `height_in` |
+| `details.joist_bearing` | `stations_in`, from the joist end |
+| `uplift_tie` | `lap_in`; in the base storey `embed_in` |
+
+This model has no set-out of its own: tracks of two lines meet at the corner on their worklines, and
+plates of rods and anchors have a nominal size. Use a set-out where that matters.
+
+### Detailed wall model from a set-out
+
+`physical_design.set_out_file` (a JSON file inside the job folder) or `physical_design.set_out`
+(inline) gives the position of every part in inches; the selections keep the sections, numbers and
+records. The two files are read together and must name the same wall lines and storeys. The field
+lists are the docstrings of the functions named here.
+
+| Set-out | Parts | Module |
+|---|---|---|
+| `walls.<line>.<storey>` | track pieces, studs, chord packs, strap or sheathed bays, bridging, anchors | `physical_wall` |
+| `openings` | jambs, headers with two-leg clips, cap and sill tracks, cripples | `physical_wall` |
+| `floor_lines`, `joist_bays` | floor members, hat strips, drag straps, joists with bearing, stiffeners and bracing | `physical_floor` |
+| `rods`, `jamb_blocks`, `floor_ties`, `wall_top_straps` | tie-down rods with plates and blocks, ties across a floor | `physical_floor` |
+| `roof` | `trusses`, `transfer_panels`, `rake_walls`, `panel_strips`, `brace_sets`, `brace_clips`, `chord_straps` | `physical_roof` |
+| `decks`, `interfaces`, `reference_system`, `covered_by` | deck panels, delegated parts, levels and grids, records that several connections carry | `physical_assembly` |
+
+* `fasteners` holds one entry per screw size: {`size`, `d_in`, `material`}. A selection names the
+  entry (`screw`, or `screw_key` where `screw` is the printed text). `part_materials` {`member`,
+  `clip`, `plate_strap`, `plate`, `nut`} names the materials of parts that have no selection.
+* **Clearance pass.** After all parts stand, every screw is tested: it joins at least two plies, has
+  the edge distance 1.5 d and the spacing 3 d (AISI S100 J4.1, J4.2), and touches no other part. A
+  screw may move a short way in its own plane, through the same plies. If one still has no place, the build stops and names
+  the connection, the screw and the reason. Number and rows never change.
+  Sheathing with a sloped edge is not counted as a ply in this test.
+* **Roof.** `slope` and `z0` give the underside of the deck: z = `z0` + `slope` x y. Trusses are
+  single slope; their webs and panel points are delegated to the supplier. `rake_walls` stand
+  between a wall top and the deck, `transfer_panels` between the truss ends of a level wall.
+* New member kinds: `drag_strap`, `ledger`, `strip_blocking`, `brace_strap`, `brace_block`,
+  `chord_strap`; panel kind `horizontal_panel_strip`. Each has `level` or a `wall_line`; a panel
+  outside a braced bay has no `wall_line`.
+* `covered_by`: [{`record_id`, `pattern`}] links a design record to the located connections that
+  carry it. A pattern that matches nothing stops the build.
+* The build summary gives `screws`, `screws_moved` and `screw_conflicts`.
+
+A joint may stand beside a member end (cut end, eccentric seat). Its `member_ends` row then has
+`joint_offset`: joint point minus modelled member end, global inches, left out when it is zero.
+
+### Portal buildings of channel packs
+
+| Block | Holds | Field list (module docstring) |
+|---|---|---|
+| `frame` | `column`, `rafter`, `knee`, `valley`, `apex`, `base` | `portal_frames` |
+| `purlins`, `girts` | sections by line and bay, line positions, laps, supports, flange braces, bridging | `portal_secondary` |
+| `straps` | list of side-wall and roof straps: bays, panels, end screws | `portal_secondary` |
+| `end_walls` | posts, post heads and bases, girts, corner connections, door header, straps | `portal_end_walls` |
+| `side_doors` | jambs, head, clips and feet; the girts are cut at the opening | `portal_doors` |
+| `struts`, `hanger_posts` | column-line struts, posts under the rafters | `cfs_physical_portal` |
+
+Rules:
+
+* **Positions come from the record.** Every bolt, screw, rod, line and step is given in inches;
+  there is no default. A missing number stops the build with the name of the field. A fastener
+  that would miss the steel it joins, a rod outside its base plate, or a plate that does not fit
+  between the flanges stops it too.
+* **Members end where they are cut.** `column.cut_in` is measured from the work point down to the
+  square cut under the rafter, `rafter.cut_in` from the ridge, `rafter.valley_cut_in` from a column
+  that carries two rafters. The modelled axis is the cut length. The joint keeps the work point and
+  its `member_ends` row gives `joint_offset` = joint point minus member end.
+* **The analysis needs a node at every cut end.** A point load there, for example the weight of the
+  bracket, sets one. The analysis merges points within 0.75 in. of each other. The elements between
+  the cut end and the work point are declared in `analysis_only` as rigid lengths. A single slope is
+  divided at midspan by the analysis and needs `apex` and `rafter.cut_in` for that joint.
+* **Knee bolts count from the work point**: `column_bolts_in` down the column, `rafter_bolts_in`
+  along the rafter. Columns of different height share one knee.
+* **Zees stand on sole plates outside the frame member**; the lips slope outward
+  (`lip_inside: false`, `lip_angle_deg` = 180 minus the slope of the lip).
+* **One column and one rafter section per building.** `frame.by_frames` is refused.
+* `end_walls` and `side_doors` need frames of channel packs. What is not selected is not modelled:
+  say in `coverage` that end walls or door frames are missing.
+
+```json
+"frame": {
+  "column": {"section": "1200S350-118", "n": 4, "material": "ZEE50", "record": "members/column", "cut_in": 6.5,
+             "interconnect": {"gap_in": 0.5, "first_in": 24.0, "last_in": -24.0, "spacing_in": 36.0, "gauge_in": 7.0,
+                              "plate_length_in": 4.0, "plate_edge_in": 1.5, "plate_material": "PL50",
+                              "bolt_d_in": 0.5, "bolt_material": "A325"}},
+  "rafter": {"...": "as column", "cut_in": 1.25},
+  "knee":   {"plate_t_in": 0.5, "plate_material": "PL50", "side_in": 5.5, "edge_in": 1.5, "column_bolts_in": [8.5, 12.0, 15.5],
+             "rafter_bolts_in": [4.5, 8.0, 11.5], "gauge_in": 7.0, "bolt_d_in": 0.75, "bolt_material": "A325", "record": "connections/knee"},
+  "apex":   {"...": "as knee, without column_bolts_in", "rafter_bolts_in": [4.0, 7.5], "record": "connections/apex"},
+  "base":   {"plate_in": [13.0, 28.0], "plate_t_in": 0.75, "plate_material": "PL50", "anchors_in": [[0.0, -12.0], [0.0, 12.0]],
+             "anchor_d_in": 0.75, "anchor_material": "ROD36", "embed_in": 12.0, "projection_in": 2.5, "cleat_t_in": 0.5,
+             "cleat_height_in": 8.0, "cleat_side_in": 5.5, "bolts_z_in": [2.5, 6.0], "gauge_in": 7.0, "bolt_d_in": 0.75,
+             "bolt_material": "A325", "weld_leg_in": 0.25, "record": "anchorage/column"}}
+```
+
+`tests/test_cfs_portal_physical.py` holds complete selections for every form, with end walls and a
+side door.
+
+Selections written for the earlier builder stop with a message that names the new field:
+
+| Earlier field | Now |
+|---|---|
+| `purlins` / `girts`: `spacing_ft`, `lap_ft`, `cleat_t_in`, `flange_brace`, ... | `lines_in`, `lap_in`, `support`, `brace` |
+| `bracing` | `straps` |
+| `knee` / `apex`: `rows`, `pitch_in` | `column_bolts_in`, `rafter_bolts_in` |
+| `base`: `n_anchors`, `bolts_per_pair`, `anchor_pattern_in` | `anchors_in`, `bolts_z_in` |
+| `sbmf` column | `past_in` added |
+| canopy `head`, `kb_end`: number, rows, pitch | bolt stations; `column.cut_in`, `knee_brace.cut_in` added |
+| `struts`: `n_bolts`; `hanger_posts.connection`: `n_rafter_bolts`, `n_clamp_bolts` | `bolts_in`; `rafter_bolts_in`, `clamp_bolts_in`, `clamp_plate_in` |
+
 ### Special bolted moment frames (`frame.sbmf`)
 
 ```json
 "frame": {"sbmf": true,
-  "column": {"section": "HSS12X12X1/2", "n": 1, "hss": {"h": 12.0, "b": 12.0, "t": 0.465}, "material": "A500C", "record": "members/frame-col"},
+  "column": {"section": "HSS12X12X1/2", "n": 1, "hss": {"h": 12.0, "b": 12.0, "t": 0.465}, "past_in": 7.9,
+             "material": "A500C", "record": "members/frame-col"},
   "rafter": {"section": "1600S350-118", "n": 2, "material": "SS55", "record": "members/frame-raf", "interconnect": {"gap_in": 12.0}},
   "joint":  {"bolt_d_in": 1.0, "a_in": 3.0, "b_in": 6.0, "c_in": 6.25, "bolt_material": "A325",
              "record": "connections/conn-knee", "record_interior": "connections/conn-valley"},
   "splice": {"at_ft": [30.0, 50.0], "plate_t_in": 0.25, "plate_in": [18.0, 13.0], "plate_material": "A572-50",
              "bolt_d_in": 0.75, "bolt_material": "A325", "rows": 3, "gauge_in": 3.0, "pitch_in": 4.5, "record": "connections/conn-apex"},
-  "base":   {"plate_t_in": 1.0, "plate_in": [14.0, 24.0], "plate_material": "A572-50", "anchor_d_in": 1.0, "n_anchors": 4,
-             "anchor_material": "F1554-55", "embed_in": 15.0, "weld_leg_in": 0.3125, "weld_material": "E70", "record": "anchorage/base-anchor"}}
+  "base":   {"plate_t_in": 1.0, "plate_in": [14.0, 24.0], "plate_material": "A572-50", "anchor_d_in": 1.0,
+             "anchors_in": [[-4.0, -9.5], [4.0, -9.5], [-4.0, 9.5], [4.0, 9.5]], "anchor_material": "F1554-55", "embed_in": 15.0, "projection_in": 3.0, "weld_leg_in": 0.3125, "weld_material": "E70", "record": "anchorage/base-anchor"}}
 ```
 
-The column is one hollow section (profile family `rhs`) from the pinned base to the beam. The
+The column is one hollow section (profile family `rhs`) from the pinned base to `past_in` above
+the beam centreline, so that all eight bolts pass through it and it stays below the top of the
+beam. Its analysis elements are declared in `analysis_only` with the name of the column. The
 beam is two lipped channels with their webs on the two column faces (`interconnect.gap_in` =
 column width), straight over the whole frame; a beam that is not straight between its ends is
 refused. Each column carries one eight-bolt group through both beam webs and both column

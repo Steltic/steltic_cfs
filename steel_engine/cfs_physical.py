@@ -9,7 +9,8 @@ linked to the calculation record that selected it.
 It is a recorder, not a designer.  It reads ``calc_package_cfs.json#/physical_design`` (the
 engineer's structured selections, schema below) and the geometry in ``cfg.py``; it never sizes
 a member, chooses a spacing, calculates a capacity or reads a selection out of prose.  A missing
-selection raises ``PhysicalDesignError`` naming the field -- nothing is defaulted silently.
+selection raises ``PhysicalDesignError`` naming the field -- nothing is defaulted silently.  Number, rows and
+spacing of fasteners may also stand in the ``detail`` object of the design record (see physical_details).
 
     physical_design = {
       "schema": "steltic.cfs_physical_design", "version": 1, "kind": "wall",
@@ -25,17 +26,22 @@ selection raises ``PhysicalDesignError`` naming the field -- nothing is defaulte
               "segments_ft": [[a, b], ...],
               "through_segments_ft": [[a, b], ...],                 # interrupted wall: chord packs and rods of the segments above pass through (no sheathing)
               "sheathing": {"thickness_in", "material", "faces", "edge_in", "field_in", "screw", "screw_d_in",
-                            "screw_material", "record"},                # sheathed segments (wood panel, steel sheet, gypsum), or
-              "strap": {"width_in", "t_in", "faces", "material", "record", "gusset": {"t_in", "material"}, "screw", "screw_d_in",
-                        "screw_material", "n_strap", "rows", "per_row", "n_gusset", "connection_record"},   # strap-braced bays
-              "chord": {"section", "material", "n", "record", "stitch_record"},
+                            "screw_material", "record",                 # storey higher than 102 in.: also "sheet_height_in" and, for a
+                            "blocking": {"width_in", "t_in", "material"}},                # horizontal joint, the strap behind it; sheathed segments (wood panel, steel sheet, gypsum), or
+              "strap": {"width_in", "t_in", "faces", "material", "record", "gusset": {"t_in", "size_in", "material"}, "screw", "screw_d_in",
+                        "screw_material", "n_strap", "per_row", "first_in", "pitch_in", "gauge_in",      # rows along the strap from the corner
+                        "n_gusset", "chord_pitch_in", "track_pitch_in", "connection_record"},   # strap-braced bays; half of n_gusset to the chord plies
+              "chord": {"section", "material", "n", "record", "stitch_record",
+                        "tie": {"t_in", "height_in", "per_ply", "pitch_in", "spacing_in", "clear_ends_in"},      # plates on both faces (n >= 2)
+                        "stitch": {"rows", "gauge_in", "spacing_in", "end_in"}},                                 # optional: screws through touching webs
               "rod": {"d_in", "material", "record"},
               "anchor": {"d_in", "spacing_in", "material", "embed_in", "record"},     # story 1
-              "uplift_tie": {"width_in", "t_in", "material", "lap_in", "n_screws", "screw", "screw_d_in", "screw_material", "record"},  # optional: strap on every stud
+              "uplift_tie": {"width_in", "t_in", "material", "lap_in", "embed_in" (base storey), "n_screws", "screw", "screw_d_in", "screw_material", "record"},  # optional: strap on every stud
               "floor_shear": {"rows", "spacing_in", "screw_d_in", "screw_material", "record"}}}}},   # stories >= 2
       "openings": [{"id", "line": "X:S", "story": 1, "start_ft", "width_ft", "sill_ft", "head_ft",
                     "header": {"section", "material", "n", "record"}, "jamb": {"section", "material", "n"},
-                    "clip_record": "connections/<id>"}],
+                    "clip_record": "connections/<id>", "clip_screws": int}],      # screws to the header webs, and as many to the jamb
+      "details": {"header_clip": {"t_in", "leg_in", "height_in"}, "joist_bearing": {"stations_in": [from the joist end]}},
       "floors": [{"level": 1, "kind": "floor" | "roof",
                   "sheathing": {"thickness_in", "material", "records": [...]},
                   "zones": [{"id", "x_ft": [x0, x1], "y_ft": [y0, y1], "span": "X" | "Y",
@@ -59,23 +65,15 @@ import runpy
 from pathlib import Path
 
 try:
-    from . import cfs_sections, physical_inputs, bim_assemblies
+    from . import cfs_sections, physical_inputs, bim_assemblies, physical_assembly
+    from .physical_details import Details, PhysicalDesignError, inches, need, require
 except ImportError:                                   # engine modules are also imported flat
-    import cfs_sections, physical_inputs, bim_assemblies
+    import cfs_sections, physical_inputs, bim_assemblies, physical_assembly
+    from physical_details import Details, PhysicalDesignError, inches, need, require
 
 SCHEMA = "steltic.cfs_physical_design"
 PACKAGE = "calc_package_cfs.json"
 Z = [0.0, 0.0, 1.0]
-
-
-class PhysicalDesignError(ValueError):
-    pass
-
-
-def need(d, key, where):
-    if not isinstance(d, dict) or d.get(key) is None:
-        raise PhysicalDesignError("physical_design: %s needs '%s'" % (where, key))
-    return d[key]
 
 
 def add(a, b, s=1.0):
@@ -117,6 +115,7 @@ class Recorder(object):
             self.decl.setdefault(k, [])
         self.profiles, self.materials, self.templates = set(), set(), {}
         self.linked = set()
+        self.axes = {}              # member id -> its two recorded axis points
 
     def link(self, refs):
         refs = [r for r in (refs or []) if r]
@@ -137,6 +136,8 @@ class Recorder(object):
         if name in self.profiles:
             return name
         p = cfs_sections.parse_designator(name)
+        if p.get("style") == "Z":
+            return self.zee(name)
         t = p["t"]
         track = p.get("style") == "T"
         dims = dict(d=p["depth"] + (2.0 * t if track else 0.0), b=p["flange"], lip=p["lip"], t=t,
@@ -146,6 +147,26 @@ class Recorder(object):
                                    basis="SFIA designation; track depth taken as the stud depth plus two track thicknesses so studs seat inside" if track
                                    else "SFIA designation, design thickness and inside bend radius"))
         self.profiles.add(name)
+        return name
+
+    def zee(self, name):
+        """Lipped zee of the section library; the library also says which way the lips slope."""
+        p = cfs_sections.parse_designator(name)
+        if p.get("style") != "Z":
+            raise PhysicalDesignError("%s is not a zee designation" % name)
+        if name not in self.profiles:
+            lip = cfs_sections.lip_profile_fields(p)
+            self.m.profile(name, "z", dict(d=p["depth"], b=p["flange"], lip=p["lip"], t=p["t"], r=cfs_sections.RADIUS_BY_MIL[p["mil"]]), designation=name, **lip,
+                           source=dict(kind="engine_section_catalog", name=name, basis="SFIA designation, design thickness and inside bend radius; lips sloped %s" % ("inward" if lip["lip_inside"] else "outward")))
+            self.profiles.add(name)
+        return name
+
+    def angle(self, h, b, t):
+        """Plain angle; its reference point is the outside corner, leg h along local Z and leg b along local Y."""
+        name = "L-%gx%gx%g" % (h, b, round(t * 1000))
+        if name not in self.profiles:
+            self.m.profile(name, "angle", dict(h=float(h), b=float(b), t=float(t)), designation="%g x %g in. x %.4f in. angle" % (h, b, t))
+            self.profiles.add(name)
         return name
 
     def flat(self, width, t):
@@ -193,12 +214,28 @@ class Recorder(object):
         return name
 
     def member(self, mid, kind, axis, profile, material, local_y, level, records=(), **props):
+        self.axes[mid] = [r6(axis[0]), r6(axis[1])]
         self.m.member(mid, kind, [r6(axis[0]), r6(axis[1])], profile, material, r12(local_y), reference_line=props.pop("reference_line", "web mid-depth centre"),
                       end_offsets=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], level=level, design_record_ids=self.link(records), **props)
         return mid
 
-    def joint(self, jid, point, level, ends=(), attachments=()):
-        row = dict(id=jid, point=r6(point), level=level, member_ends=[dict(member_id=m, end=e) for m, e in ends])
+    def joint(self, jid, point, level, ends=(), attachments=(), offsets=None):
+        """offsets: {member id: joint point minus modelled member end}, global inches, for a member that ends beside the joint
+        point (end cut, eccentric seat).  A zero offset is not written.  An offset that contradicts the recorded axis stops."""
+        point = r6(point)
+        row = dict(id=jid, point=point, level=level, member_ends=[dict(member_id=m, end=e) for m, e in ends])
+        for end in row["member_ends"]:
+            offset = (offsets or {}).get(end["member_id"])
+            if offset is None:
+                continue
+            axis = self.axes.get(end["member_id"])
+            if axis:
+                exact = [round(p - a, 6) for p, a in zip(point, axis[0 if end["end"] == "start" else 1])]
+                if max(abs(a - b) for a, b in zip(exact, offset)) > 1e-3:
+                    raise PhysicalDesignError("joint %s: the offset %s of %s is not the joint point minus the modelled member end, %s" % (jid, r6(offset), end["member_id"], exact))
+                offset = exact
+            if any(r6(offset)):
+                end["joint_offset"] = r6(offset)
         if attachments:
             row["attachments"] = [dict(member_id=m, station=round(float(s), 12), offset=r6(o)) for m, s, o in attachments]
         self.m.record("joints", row)
@@ -243,8 +280,66 @@ class WallModel(object):
         self.tracks = {}            # (line, story, 'B'|'T') -> dict(id, P0, u, n, length, t)
         self.track_studs = {}       # track id -> list of (station, flange_dir, section)
         self.frame_screw = need(need(pd, "fasteners", "root"), "frame_screw", "fasteners")
+        self.details = Details(pd, pkg)
         for mid, spec in need(pd, "materials", "root").items():
             rec.material(mid, spec)
+
+    # ---- numbers of the repeated details ----
+    def tie(self, st, where):
+        ch = st["chord"]
+        return self.details.merge(where + " chord.tie", ch.get("tie"), dict(record=ch["stitch_record"]))
+
+    def strap(self, st, where):
+        sp = st["strap"]
+        return self.details.merge(where + " strap", {k: v for k, v in sp.items() if k != "record"}, dict(record=sp.get("connection_record")))
+
+    def header_clip(self, op):
+        return self.details.get("header_clip", dict(record=op.get("clip_record") or op["header"]["record"], clip_screws=op.get("clip_screws")))
+
+    def bearing(self, zn):
+        return self.details.get("joist_bearing", dict(zn.get("bearing") or {}, record=zn["bearing_record"]))
+
+    def missing_numbers(self):
+        """One message with every number that the selections and the design records leave out."""
+        out = []
+        for key, line in need(self.pd, "wall_lines", "root").items():
+            for k, st in need(line, "stories", key).items():
+                where, ch = "%s storey %s" % (key, k), st.get("chord") or {}
+                if ch.get("stitch_record") and int(ch.get("n", 1)) > 1 and (st.get("segments_ft") or st.get("through_segments_ft")):
+                    tie = self.tie(st, where)
+                    out.append((tie, ("t_in", "height_in", "per_ply") + (() if tie.get("per_ply") == 1 else ("pitch_in",)) + ("spacing_in", "clear_ends_in")))
+                if st.get("strap") and st.get("segments_ft"):
+                    out += [(self.strap(st, where), ("n_strap", "per_row", "first_in", "pitch_in", "gauge_in", "n_gusset", "chord_pitch_in", "track_pitch_in")),
+                            (self.details.merge(where + " strap.gusset", st["strap"].get("gusset")), ("t_in", "size_in"))]
+        out += [(self.header_clip(op), ("clip_screws", "t_in", "leg_in", "height_in")) for op in self.pd.get("openings", []) if op.get("header")]
+        out += [(self.bearing(zn), ("stations_in",)) for fl in self.pd.get("floors", []) for zn in fl.get("zones", []) if zn.get("bearing_record")]
+        require(out)
+
+    @staticmethod
+    def divide(length, spacing):
+        """Number of equal steps that are not wider than the recorded spacing."""
+        return max(1, int(math.ceil(length / float(spacing) - 1e-9)))
+
+    # ---- a bottom track is interrupted at a door: the piece at a station of the line ----
+    @staticmethod
+    def pieces(tr):
+        return tr.get("pieces") or [(tr["id"], 0.0, tr["length"])]
+
+    def at_track(self, tr, s, what="a part of the wall"):
+        for mid, p, q in self.pieces(tr):
+            if p - 0.02 <= s <= q + 0.02:
+                return mid, min(1.0, max(0.0, (s - p) / (q - p)))
+        raise PhysicalDesignError("physical_design: %s stands at %.1f in. of the line, where %s is interrupted by a door" % (what, s, tr["id"]))
+
+    def covered(self, tr, s):
+        return any(p < s < q for _m, p, q in self.pieces(tr))
+
+    def face(self, st, tracks):
+        """Outside of the track flange, strap blocking and tie plates: here sheathing and gusset plates lie on the wall."""
+        ch, sh = st.get("chord") or {}, st.get("sheathing") or {}
+        tie = float(self.tie(st, "")["t_in"]) if ch.get("stitch_record") and int(ch.get("n", 1)) > 1 and st.get("sheathing") else 0.0
+        top = tracks["TT"]["t"] * (2 if tracks["TT"].get("ply2") else 1)
+        return self.dw / 2.0 + max(tracks["BT"]["t"], top, tie, float((sh.get("blocking") or {}).get("t_in", 0.0)))
 
     # ---- geometry of a line ----
     def frame(self, line):
@@ -274,9 +369,12 @@ class WallModel(object):
         ttop = cfs_sections.parse_designator(topname)["t"]
         for tag, z, ly, recs in (("BT", zb, Z, []), ("TT", zt, neg(Z), [st.get("top_track_record")])):
             sec_, mat_, th_ = (tname, tmat, tt) if tag == "BT" else (topname, topmat, ttop)
-            tid = r.member(base + ":" + tag, "bottom_track" if tag == "BT" else "top_track", [self.pt(P0, u, 0.0, z), self.pt(P0, u, Lw, z)], sec_, mat_, ly, lvl,
-                           recs, storey=k, wall_line=key, role="bottom track" if tag == "BT" else "top track")
-            tracks[tag] = dict(id=tid, z=z, P0=P0, u=u, n=n, length=Lw, t=th_)
+            doors = sorted((float(op["start_ft"]) * 12.0 - self.s0(line), (float(op["start_ft"]) + float(op["width_ft"])) * 12.0 - self.s0(line)) for op in openings if tag == "BT" and float(op.get("sill_ft") or 0.0) < 0.01)
+            runs = [(p, q) for p, q in zip([0.0] + [d[1] for d in doors], [d[0] for d in doors] + [Lw]) if q - p > 0.5]
+            pieces = [(r.member("%s:%s%s" % (base, tag, ":%d" % i if i > 1 else ""), "bottom_track" if tag == "BT" else "top_track", [self.pt(P0, u, p, z), self.pt(P0, u, q, z)], sec_, mat_, ly, lvl,
+                                recs, storey=k, wall_line=key, role="bottom track" if tag == "BT" else "top track"), p, q) for i, (p, q) in enumerate(runs, 1)]
+            tid = pieces[0][0]
+            tracks[tag] = dict(id=tid, z=z, P0=P0, u=u, n=n, length=Lw, t=th_, pieces=pieces)
             self.tracks[(key, k, tag)] = tracks[tag]
             self.track_studs[tid] = []
         if int(top.get("n", 1)) == 2:
@@ -294,14 +392,16 @@ class WallModel(object):
         taken = []                                  # (lo, hi) stations occupied by packs / openings
         verticals = []                              # (station, flange_dir, section, material, role, records)
 
-        def pack(s_lo, sel, n_ply, role, records):
-            b = cfs_sections.parse_designator(sel["section"])["flange"]
+        def pack(s_lo, sel, n_ply, role, records, mirror=False):
+            """Plies side by side, toe to toe and web to web in turn; the first web stands at s_lo, or at the far end of the pack (mirror).
+            A station is the middle of the web, so webs that touch stand one thickness apart."""
+            p_ = cfs_sections.parse_designator(sel["section"]); b, t_ = p_["flange"], p_["t"]
             for i in range(n_ply):
-                lo = s_lo + i * b
-                if i % 2 == 0:
-                    verticals.append((lo, 1.0, sel["section"], sel["material"], role, records))
+                lo, j = s_lo + i * b, (n_ply - 1 - i) if mirror else i
+                if (j % 2 == 0) != mirror:
+                    verticals.append((lo + t_ / 2.0, 1.0, sel["section"], sel["material"], role, records))
                 else:
-                    verticals.append((lo + b, -1.0, sel["section"], sel["material"], role, records))
+                    verticals.append((lo + b - t_ / 2.0, -1.0, sel["section"], sel["material"], role, records))
             taken.append((s_lo - 0.01, s_lo + n_ply * b + 0.01))
             return n_ply * b
 
@@ -325,7 +425,7 @@ class WallModel(object):
             a = float(op["start_ft"]) * 12.0 - self.s0(line); e = a + float(op["width_ft"]) * 12.0
             jm = need(op, "jamb", "opening " + op["id"]); nj = int(need(jm, "n", "jamb"))
             bj = cfs_sections.parse_designator(jm["section"])["flange"]
-            pack(a - nj * bj, jm, nj, "jamb stud", [need(op, "header", "opening")["record"]])
+            pack(a - nj * bj, jm, nj, "jamb stud", [need(op, "header", "opening")["record"]], mirror=True)      # the header clips need a web at the opening
             pack(e, jm, nj, "jamb stud", [op["header"]["record"]])
             taken.append((a - 0.01, e + 0.01))
         sp = float(need(stud, "spacing_in", key + " stud"))
@@ -365,9 +465,10 @@ class WallModel(object):
             mid = r.member("%s:V%03d" % (base, i), "stud", [self.pt(P0, u, s, z0), self.pt(P0, u, s, z1)], sec, mat, [fd * u[0], fd * u[1], 0.0], lvl,
                            records, storey=k, wall_line=key, role=role, station_in=round(s, 4))
             for tag, end, zz, off in (("BT", "start", z0, tt / 2.0), ("TT", "end", z1, -ttop / 2.0)):
+                host, rel = self.at_track(tracks[tag], s, "stud " + mid)
                 jid = r.joint("%s:%s" % (mid, "B" if tag == "BT" else "T"), self.pt(P0, u, s, zz), lvl, ends=[(mid, end)],
-                              attachments=[(tracks[tag]["id"], s / Lw, [0.0, 0.0, off])])
-                ids[tag].append(jid)
+                              attachments=[(host, rel, [0.0, 0.0, off])])
+                ids[tag].append((jid, host))
             self.track_studs[tracks["BT"]["id"]].append((s, fd, sec)); self.track_studs[tracks["TT"]["id"]].append((s, fd, sec))
         self.track_fastening(key, k, tracks, ids, lvl)
         if st.get("uplift_tie"):
@@ -405,27 +506,29 @@ class WallModel(object):
         rad = float(need(fs, "d_in", "frame_screw")) / 2.0
         for tag in ("BT", "TT"):
             tr = tracks[tag]
-            parts = []
-            for i, (s, fd, sec) in enumerate(sorted(self.track_studs[tr["id"]]), 1):
-                p = cfs_sections.parse_designator(sec)
-                x = s + fd * p["flange"] / 2.0
-                for side, sg in (("a", 1.0), ("b", -1.0)):
-                    parts.append(cyl("scr-%03d%s" % (i, side), "screw", fs["material"], [x, sg * (p["depth"] / 2.0 + tr["t"] + 0.05), 1.0], [0.0, -sg, 0.0], 0.55, rad,
-                                     size=fs["size"], role="stud flange to track flange"))
-            receivers = [dict(id="track", kind="member", axis=[[0.0, 0.0, 0.0], [tr["length"], 0.0, 0.0]])]
-            tpl = r.template("STUD-TRACK", parts, receivers, [fs["record"]], "One %s screw through each track flange into each stud flange, at every stud and chord ply on this track" % fs["size"])
-            origin = self.pt(tr["P0"], tr["u"], 0.0, tr["z"])
-            jid = r.joint(tr["id"] + ":A", origin, lvl, ends=[(tr["id"], "start")])
-            cid = r.instance("C:%s:S%d:%s:studs" % (key, k, tag), jid, tpl, origin, tr["u"], tr["n"] if tag == "BT" else neg(tr["n"]), dict(track=tr["id"]),
-                             [fs["record"]], lvl, family="stud-to-track fastening")
-            je = r.joint(tr["id"] + ":Z", self.pt(tr["P0"], tr["u"], tr["length"], tr["z"]), lvl, ends=[(tr["id"], "end")])
-            r.shared(je, [cid], "Track end is fastened to the end stud of the wall by the stud-to-track screws of this track")
+            made = {}
+            for number, (host, s0, s1) in enumerate(self.pieces(tr), 1):
+                parts = []
+                for i, (s, fd, sec) in enumerate(sorted(q for q in self.track_studs[tr["id"]] if s0 - 0.02 <= q[0] <= s1 + 0.02), 1):
+                    p = cfs_sections.parse_designator(sec)
+                    x = s - s0 + fd * p["flange"] / 2.0
+                    for side, sg in (("a", 1.0), ("b", -1.0)):
+                        parts.append(cyl("scr-%03d%s" % (i, side), "screw", fs["material"], [x, sg * (p["depth"] / 2.0 + tr["t"] + 0.05), 1.0], [0.0, -sg, 0.0], 0.55, rad,
+                                         size=fs["size"], role="stud flange to track flange"))
+                receivers = [dict(id="track", kind="member", axis=[[0.0, 0.0, 0.0], [s1 - s0, 0.0, 0.0]])]
+                tpl = r.template("STUD-TRACK", parts, receivers, [fs["record"]], "One %s screw through each track flange into each stud flange, at every stud and chord ply on this track" % fs["size"])
+                origin = self.pt(tr["P0"], tr["u"], s0, tr["z"])
+                jid = r.joint(host + ":A", origin, lvl, ends=[(host, "start")])
+                cid = made[host] = r.instance("C:%s:S%d:%s:studs%s" % (key, k, tag, ":%d" % number if number > 1 else ""), jid, tpl, origin, tr["u"], tr["n"] if tag == "BT" else neg(tr["n"]), dict(track=host),
+                                              [fs["record"]], lvl, family="stud-to-track fastening")
+                je = r.joint(host + ":Z", self.pt(tr["P0"], tr["u"], s1, tr["z"]), lvl, ends=[(host, "end")])
+                r.shared(je, [cid], "Track end is fastened to the end stud of the wall by the stud-to-track screws of this track")
             if tr.get("ply2"):
                 for end, s_ in (("start", 0.0), ("end", tr["length"])):
                     j2 = r.joint("%s:%s" % (tr["ply2"], "A" if end == "start" else "Z"), self.pt(tr["P0"], tr["u"], s_, tr["z"] + tr["t"]), lvl, ends=[(tr["ply2"], end)])
                     r.shared(j2, [cid], "Second top-track ply nested on the first and fastened to it through the stud-to-track screws of this track")
-            for j in joint_ids[tag]:
-                r.shared(j, [cid], "Stud end seated in the track and fastened by the located stud-to-track screws of this track")
+            for j, host in joint_ids[tag]:
+                r.shared(j, [made[host]], "Stud end seated in the track and fastened by the located stud-to-track screws of this track")
 
     # ---- sheathing panels and their screws ----
     def sheathing(self, key, k, si, a, e, st, tracks, P0, u, n, lvl, aline, number):
@@ -436,12 +539,16 @@ class WallModel(object):
         rad = float(need(sh, "screw_d_in", "sheathing")) / 2.0
         zb, zt = tracks["BT"]["z"], tracks["TT"]["z"]
         h, Ls = zt - zb, e - a
-        Lw = tracks["BT"]["length"]
+        plane, block, high = self.face(st, tracks), sh.get("blocking"), h
+        if h > 102.0:                                        # higher than one sheet of 8 ft: the selection says where the horizontal joint is
+            high = float(need(sh, "sheet_height_in", "sheathing of %s storey %d (%.0f in. high)" % (key, k, h)))
+            if high < h - 6.0 and not block:
+                raise PhysicalDesignError("physical_design: %s storey %d: the horizontal sheet joint at %g in. needs 'blocking' (width_in, t_in, material) behind it" % (key, k, high))
         studs = sorted(s - a for s, fd, sec in self.track_studs[tracks["BT"]["id"]] if a + 1.0 < s < e - 1.0)
 
         def run(x0, z0, x1, z1, pitch):
             length = math.hypot(x1 - x0, z1 - z0)
-            m = max(1, int(math.floor(length / pitch + 1e-9)))
+            m = self.divide(length, pitch)
             return [(x0 + (x1 - x0) * i / m, z0 + (z1 - z0) * i / m) for i in range(m + 1)]
 
         def template(mirror):
@@ -451,8 +558,8 @@ class WallModel(object):
             joints = [x for x in (48.0 * i for i in range(1, int(Ls // 48.0) + 1)) if x < Ls - 6.0]
             for x in joints:
                 pts += run(x, 1.0 + edge, x, h - 1.0 - edge, edge)
-            if h > 96.0 + 6.0:
-                pts += run(0.75 + edge, 96.0, Ls - 0.75 - edge, 96.0, edge)
+            if high < h - 6.0:
+                pts += run(0.75 + edge, high, Ls - 0.75 - edge, high, edge)
             for s in studs:
                 x = (Ls - s) if mirror else s
                 if all(abs(x - j) > 1.0 for j in joints):
@@ -460,13 +567,15 @@ class WallModel(object):
             uniq = sorted({(round(x, 3), round(z, 3)) for x, z in pts})
             parts = [cyl("scr-%04d" % i, "screw", sh["screw_material"], [x, t + 0.05, z], [0.0, -1.0, 0.0], t + 0.6, rad, size=sh["screw"], role="sheathing to framing")
                      for i, (x, z) in enumerate(uniq, 1)]
-            receivers = [dict(id="track", kind="member", axis=[[0.0, -self.dw / 2.0, 0.0], [Ls, -self.dw / 2.0, 0.0]]), dict(id="panel", kind="panel")]
+            if high < h - 6.0:
+                parts.append(box("blocking", "strap", block["material"], [0.0, -float(block["t_in"]), high - float(block["width_in"]) / 2.0], [Ls, float(block["t_in"]), float(block["width_in"])], role="strap blocking behind the horizontal sheet joint"))
+            receivers = [dict(id="track", kind="member", axis=[[0.0, -plane, 0.0], [Ls, -plane, 0.0]]), dict(id="panel", kind="panel")]
             return r.template("SHEATHING", parts, receivers, [sh["record"]],
                               "%s screws at %g in. o.c. on all panel edges (blocked, 48 in. sheets) and %g in. o.c. in the field, %g in. sheathing" % (sh["screw"], edge, field, t))
 
         for f in range(faces):
             sg = 1.0 if f == 0 else -1.0
-            off = sg * (self.dw / 2.0 + t / 2.0)
+            off = sg * (plane + t / 2.0)
             v = [self.pt(P0, u, a, zb, n, off), self.pt(P0, u, e, zb, n, off), self.pt(P0, u, e, zt, n, off), self.pt(P0, u, a, zt, n, off)]
             pid = "P:%s:S%d:G%d:F%d" % (key, k, si, f + 1)
             r.m.panel(pid, "wall_sheathing", [r6(p) for p in v], t, sh["material"], level=lvl, storey=k, wall_line=key, face="+" if f == 0 else "-",
@@ -477,11 +586,12 @@ class WallModel(object):
             else:
                 r.decl["candidate_panel_replacements"][-1]["entity_ids"].append(pid)
             if f == 0:
-                origin = self.pt(P0, u, a, zb, n, self.dw / 2.0); xa, ya, s_at = u, n, a
+                origin = self.pt(P0, u, a, zb, n, plane); xa, ya, s_at = u, n, a
             else:
-                origin = self.pt(P0, u, e, zb, n, -self.dw / 2.0); xa, ya, s_at = neg(u), neg(n), e
-            jid = r.joint("J:%s" % pid, origin, lvl, attachments=[(tracks["BT"]["id"], s_at / Lw, [sg * n[0] * self.dw / 2.0, sg * n[1] * self.dw / 2.0, 0.0])])
-            r.instance("C:%s" % pid, jid, template(f == 1), origin, xa, ya, dict(track=tracks["BT"]["id"], panel=pid), [sh["record"]], lvl, family="sheathing fastening")
+                origin = self.pt(P0, u, e, zb, n, -plane); xa, ya, s_at = neg(u), neg(n), e
+            host, rel = self.at_track(tracks["BT"], s_at, "sheathing " + pid)
+            jid = r.joint("J:%s" % pid, origin, lvl, attachments=[(host, rel, [sg * n[0] * plane, sg * n[1] * plane, 0.0])])
+            r.instance("C:%s" % pid, jid, template(f == 1), origin, xa, ya, dict(track=host, panel=pid), [sh["record"]], lvl, family="sheathing fastening")
 
     # ---- flat-strap X bracing of one bay with its gusset connections ----
     def straps(self, key, k, si, a, e, st, tracks, P0, u, n, lvl, aline, number):
@@ -490,36 +600,49 @@ class WallModel(object):
         width, t, faces = float(need(sp_, "width_in", "strap")), float(need(sp_, "t_in", "strap")), int(need(sp_, "faces", "strap"))
         gus = need(sp_, "gusset", "strap"); tg = float(need(gus, "t_in", "gusset"))
         ch = need(st, "chord", key + " (braced bay)")
-        cw = int(ch["n"]) * cfs_sections.parse_designator(ch["section"])["flange"]
+        nply, ply = int(ch["n"]), cfs_sections.parse_designator(ch["section"])["flange"]; cw = nply * ply
         zb, zt = tracks["BT"]["z"], tracks["TT"]["z"]
         xa, xe = a + cw, e - cw
         wb, hb = xe - xa, zt - zb
         Ld = math.hypot(wb, hb); cx, cz = wb / Ld, hb / Ld
         prof = r.flat(width, t)
         rad = float(need(sp_, "screw_d_in", "strap")) / 2.0
-        nst, per_row, ngu = int(need(sp_, "n_strap", "strap")), int(need(sp_, "per_row", "strap")), int(need(sp_, "n_gusset", "strap"))
+        num, d = self.strap(st, "%s storey %d" % (key, k)), 2.0 * rad
+        nst, per_row, ngu = int(num["n_strap"]), int(num["per_row"]), int(num["n_gusset"])
+        first, pitch, gauge, chord_pitch, track_pitch, gsize = [float(v) for v in (num["first_in"], num["pitch_in"], num["gauge_in"], num["chord_pitch_in"], num["track_pitch_in"], need(gus, "size_in", "gusset"))]
         rows = int(math.ceil(nst / float(per_row)))
-        gsize = max(12.0, math.ceil(cw + (3.0 + rows * 1.0 + 1.0) * max(cx, cz) + width / 2.0))
+        half = ngu // 2
+        chord_rows, plane = int(math.ceil(half / float(nply))), self.face(st, tracks)
+        stop = lambda why: PhysicalDesignError("physical_design: %s storey %d strap end: %s" % (key, k, why))
+        if (per_row - 1) * gauge + 3.0 * d > width + 1e-6:
+            raise stop("%d screws at %g in. do not fit across the %g in. strap" % (per_row, gauge, width))
+        last = first + (rows - 1) * pitch; lat = (per_row - 1) / 2.0 * gauge
+        spots = [(al * cx + g * -cz, al * cz + g * cx) for al in (first, last) for g in (-lat, lat)]
+        if min(min(x + cw, z) for x, z in spots) < 1.5 * d or max(max(x + cw, z) for x, z in spots) > gsize - 1.5 * d:
+            raise stop("%d rows at %g in. from %g in. leave the %g in. gusset plate" % (rows, pitch, first, gsize))
+        if 1.5 + (chord_rows - 1) * chord_pitch > gsize - 1.5 * d or 1.5 + (ngu - half - 1) * track_pitch > gsize - 1.5 * d:
+            raise stop("the gusset screws at %g in. (chord) and %g in. (track) do not fit on the %g in. plate" % (chord_pitch, track_pitch, gsize))
+        if ch.get("stitch_record") and nply > 1 and float(self.tie(st, "")["clear_ends_in"]) < gsize:
+            raise stop("chord.tie clear_ends_in puts a tie plate on the %g in. gusset plate" % gsize)
         rec, crec = need(sp_, "record", "strap"), need(sp_, "connection_record", "strap")
         Lw = tracks["BT"]["length"]
 
         def template(s_):
-            ys0 = s_ * (self.dw / 2.0 + tg + t / 2.0)                 # strap plane from the wall centreline, local y
-            yg = (self.dw / 2.0 if s_ > 0 else -self.dw / 2.0 - tg) - ys0
+            ys0 = s_ * (plane + tg + t / 2.0)                 # strap plane from the wall centreline, local y
+            yg = (plane if s_ > 0 else -plane - tg) - ys0
             ys = 0.0
             parts = [box("gusset", "gusset_plate", gus["material"], [-cw, yg, 0.0], [gsize, tg, gsize], role="strap gusset plate", thickness_in=tg)]
             for i in range(rows):
-                for j in range(per_row):
-                    al = 3.0 + i * 1.0
-                    lat = (j - (per_row - 1) / 2.0) * min(1.25, (width - 1.0) / max(1, per_row - 1))
+                for j in range(min(per_row, nst - i * per_row)):
+                    al = first + i * pitch
+                    lat = (j - (per_row - 1) / 2.0) * gauge
                     parts.append(cyl("scr-s-%02d-%d" % (i + 1, j + 1), "screw", sp_["screw_material"], [al * cx - lat * cz, ys + s_ * (t / 2.0 + 0.05), al * cz + lat * cx], [0.0, -s_, 0.0], tg + t + 0.5, rad,
                                      size=sp_["screw"], role="strap to gusset"))
-            half = ngu // 2
-            for i in range(half):
-                parts.append(cyl("scr-c-%02d" % (i + 1), "screw", sp_["screw_material"], [-cw / 2.0, yg + (tg + 0.05 if s_ > 0 else -0.05), 1.5 + i * (gsize - 3.0) / max(1, half - 1)], [0.0, -s_, 0.0], tg + 0.6, rad,
+            for i in range(half):                                # one column in the middle of each ply, none on a seam
+                parts.append(cyl("scr-c-%02d" % (i + 1), "screw", sp_["screw_material"], [-ply * (i % nply + 0.5), yg + (tg + 0.05 if s_ > 0 else -0.05), 1.5 + (i // nply) * chord_pitch], [0.0, -s_, 0.0], tg + 0.6, rad,
                                  size=sp_["screw"], role="gusset to chord stud"))
             for i in range(ngu - half):
-                parts.append(cyl("scr-t-%02d" % (i + 1), "screw", sp_["screw_material"], [-cw + 1.5 + i * (gsize - 3.0) / max(1, ngu - half - 1), yg + (tg + 0.05 if s_ > 0 else -0.05), 0.6], [0.0, -s_, 0.0], tg + 0.6, rad,
+                parts.append(cyl("scr-t-%02d" % (i + 1), "screw", sp_["screw_material"], [-cw + 1.5 + i * track_pitch, yg + (tg + 0.05 if s_ > 0 else -0.05), 0.6], [0.0, -s_, 0.0], tg + 0.6, rad,
                                  size=sp_["screw"], role="gusset to track"))
             receivers = [dict(id="strap", kind="member", axis=[[0.0, ys, 0.0], [12.0 * cx, ys, 12.0 * cz]]), dict(id="track", kind="member", axis=[[0.0, -ys0, 0.0], [12.0, -ys0, 0.0]])]
             return r.template("STRAP-END", parts, receivers, [crec],
@@ -528,7 +651,7 @@ class WallModel(object):
         ids = []
         for f in range(faces):
             sf = 1.0 if f == 0 else -1.0
-            off = sf * (self.dw / 2.0 + tg + t / 2.0)
+            off = sf * (plane + tg + t / 2.0)
             for tag, (x0, z0, x1, z1) in (("U", (xa, zb, xe, zt)), ("D", (xa, zt, xe, zb))):
                 A, B = self.pt(P0, u, x0, z0, n, off), self.pt(P0, u, x1, z1, n, off)
                 ax = [(B[i] - A[i]) / Ld for i in range(3)]
@@ -543,9 +666,10 @@ class WallModel(object):
                     tr = tracks["BT"] if szz > 0 else tracks["TT"]
                     pnt = self.pt(P0, u, xs, zs, n, off)
                     origin = pnt
-                    jid = r.joint("%s:%s" % (mid, "A" if end == "start" else "B"), pnt, lvl, ends=[(mid, end)], attachments=[(tr["id"], xs / Lw, [n[0] * off, n[1] * off, 0.0])])
+                    host, rel = self.at_track(tr, xs, "strap " + mid)
+                    jid = r.joint("%s:%s" % (mid, "A" if end == "start" else "B"), pnt, lvl, ends=[(mid, end)], attachments=[(host, rel, [n[0] * off, n[1] * off, 0.0])])
                     r.instance("C:%s:%s" % (mid, "A" if end == "start" else "B"), jid, template(sf * sy), origin, [sx * u[0], sx * u[1], 0.0], [sy * n[0], sy * n[1], 0.0],
-                               dict(strap=mid, track=tr["id"]), [crec, rec], lvl, family="strap end connection")
+                               dict(strap=mid, track=host), [crec, rec], lvl, family="strap end connection")
         r.decl["candidate_panel_replacements"].append(dict(candidate_id="cfs:wall:%s:%s:story:%d:segment:%d" % (aline.split(":")[0], aline.split(":")[1], k, number),
                                                             entity_ids=ids, basis="Braced bay declared as located tension straps with their gusset connections"))
 
@@ -554,28 +678,29 @@ class WallModel(object):
         an = need(st, "anchor", key + " base storey")
         d, sp, emb = float(need(an, "d_in", "anchor")), float(need(an, "spacing_in", "anchor")), float(need(an, "embed_in", "anchor"))
         Ls = e - a
-        m = max(1, int(math.floor((Ls - 12.0) / sp + 1e-9)))
-        xs = [6.0 + (Ls - 12.0) * i / m for i in range(m + 1)]
+        m = self.divide(Ls - 12.0, sp)
+        xs = [x for x in (6.0 + (Ls - 12.0) * i / m for i in range(m + 1)) if self.covered(bt, a + x)]
         parts = []
         for i, x in enumerate(xs, 1):
-            parts.append(cyl("anchor-%02d" % i, "anchor_rod", an["material"], [x, 0.0, -emb], Z, emb + 2.0, d / 2.0, diameter_in=d, role="track shear anchor"))
+            parts.append(cyl("anchor-%02d" % i, "anchor_rod", an["material"], [x, 0.0, -emb], Z, emb + 2.0, d / 2.0, diameter_in=d, size=inches(d), role="track shear anchor"))
             parts.append(box("washer-%02d" % i, "plate_washer", an["material"], [x - 1.5, -1.5, bt["t"] / 2.0], [3.0, 3.0, 0.25], role="plate washer"))
         fid = self.foundation()
         receivers = [dict(id="track", kind="member", axis=[[0.0, 0.0, 0.0], [Ls, 0.0, 0.0]]), dict(id="foundation", kind="interface")]
         tpl = r.template("TRACK-ANCHORS", parts, receivers, [an["record"]], "%g in. dia. anchors at %g in. o.c. (maximum) with plate washers through the bottom track of the sheathed segment" % (d, sp))
         origin = self.pt(bt["P0"], bt["u"], a, bt["z"])
-        jid = r.joint("J:%s:S%d:G%d:anchors" % (key, lvl + 1, si), origin, lvl, attachments=[(bt["id"], a / bt["length"], [0.0, 0.0, 0.0])])
-        r.instance("C:%s:S%d:G%d:anchors" % (key, lvl + 1, si), jid, tpl, origin, bt["u"], bt["n"], dict(track=bt["id"], foundation=fid), [an["record"]], lvl, family="track shear anchorage")
+        host, rel = self.at_track(bt, a, "anchor row")
+        jid = r.joint("J:%s:S%d:G%d:anchors" % (key, lvl + 1, si), origin, lvl, attachments=[(host, rel, [0.0, 0.0, 0.0])])
+        r.instance("C:%s:S%d:G%d:anchors" % (key, lvl + 1, si), jid, tpl, origin, bt["u"], bt["n"], dict(track=host, foundation=fid), [an["record"]], lvl, family="track shear anchorage")
 
     def uplift_ties(self, key, k, st, studs, bt, lvl):
         """Wind uplift straps on the wall studs: one strap on the outside flange of every stud that is not a chord or jamb ply,
         lapped across the floor onto the stud below (upper storeys) or cast into the foundation (base storey)."""
         r = self.r; ut = st["uplift_tie"]
-        w, t, lap = float(need(ut, "width_in", "uplift_tie")), float(need(ut, "t_in", "uplift_tie")), float(ut.get("lap_in", 10.0))
+        w, t, lap = float(need(ut, "width_in", "uplift_tie")), float(need(ut, "t_in", "uplift_tie")), float(need(ut, "lap_in", "uplift_tie"))
         ns, d = int(need(ut, "n_screws", "uplift_tie")), float(need(ut, "screw_d_in", "uplift_tie"))
         at_base = k == 1 or bool(st.get("anchor"))
-        drop = float(ut.get("embed_in", 6.0)) if at_base else self.zone(k - 1) + lap
-        y0 = self.dw / 2.0
+        drop = float(need(ut, "embed_in", "uplift_tie of the base storey")) if at_base else self.zone(k - 1) + lap
+        y0 = self.dw / 2.0 + bt["t"]
         zs = [1.0 + (lap - 2.0) * j / max(1, ns - 1) for j in range(ns)]
         parts = []
         for i, (s_, fd, sec) in enumerate(studs, 1):
@@ -603,32 +728,48 @@ class WallModel(object):
         fs = need(st, "floor_shear", "%s storey %d" % (key, k))
         rows, sp = int(need(fs, "rows", "floor_shear")), float(need(fs, "spacing_in", "floor_shear"))
         Ls = e - a
-        m = max(1, int(math.floor((Ls - 2.0) / sp + 1e-9)))
+        m = self.divide(Ls - 2.0, sp)
         ys = [0.0] if rows == 1 else [-1.5 + 3.0 * j / (rows - 1) for j in range(rows)]
         pk = fs.get("part_kind", "screw"); pl = float(fs.get("length_in", 1.3))
         parts = [cyl("%s-%04d-%d" % ("anchor" if pk != "screw" else "scr", i, j), pk, fs["screw_material"], [1.0 + (Ls - 2.0) * i / m, y, bt["t"] / 2.0 + 0.05], neg(Z), pl, float(fs["screw_d_in"]) / 2.0,
                      size=fs.get("screw"), role="bottom track to floor framing")
-                 for i in range(m + 1) for j, y in enumerate(ys, 1)]
+                 for i in range(m + 1) if self.covered(bt, a + 1.0 + (Ls - 2.0) * i / m) for j, y in enumerate(ys, 1)]
         recs = [fs["record"]]
         if fs.get("uplift_rows"):                      # Type II wall: dedicated uplift row(s) beside the shear rows
-            mu = max(1, int(math.floor((Ls - 2.0) / float(fs["uplift_spacing_in"]) + 1e-9)))
+            mu = self.divide(Ls - 2.0, fs["uplift_spacing_in"])
             for j in range(int(fs["uplift_rows"])):
                 yu = 2.4 * (1.0 if j == 0 else -1.0)
                 parts += [cyl("up-%04d-%d" % (i, j + 1), "screw", fs["screw_material"], [1.0 + (Ls - 2.0) * i / mu, yu, bt["t"] / 2.0 + 0.05], neg(Z), pl, float(fs["screw_d_in"]) / 2.0,
-                              size=fs.get("screw"), role="bottom track uplift tie") for i in range(mu + 1)]
+                              size=fs.get("screw"), role="bottom track uplift tie") for i in range(mu + 1) if self.covered(bt, a + 1.0 + (Ls - 2.0) * i / mu)]
             recs.append(need(fs, "uplift_record", "floor_shear"))
         receivers = [dict(id="track", kind="member", axis=[[0.0, 0.0, 0.0], [Ls, 0.0, 0.0]])]
         tpl = r.template("FLOOR-SHEAR", parts, receivers, recs, "%d row(s) of %s at %g in. o.c. through the bottom track web into the floor below the wall segment%s" % (
             rows, "screws" if pk == "screw" else "anchors", sp, ("; %d uplift row(s) at %g in. o.c." % (fs["uplift_rows"], fs["uplift_spacing_in"])) if fs.get("uplift_rows") else ""))
         origin = self.pt(bt["P0"], bt["u"], a, bt["z"])
-        jid = r.joint("J:%s:S%d:G%d:shear" % (key, k, si), origin, lvl, attachments=[(bt["id"], a / bt["length"], [0.0, 0.0, 0.0])])
-        r.instance("C:%s:S%d:G%d:shear" % (key, k, si), jid, tpl, origin, bt["u"], bt["n"], dict(track=bt["id"]), recs, lvl, family="wall-to-floor shear transfer")
+        host, rel = self.at_track(bt, a, "wall-to-floor screw row")
+        jid = r.joint("J:%s:S%d:G%d:shear" % (key, k, si), origin, lvl, attachments=[(host, rel, [0.0, 0.0, 0.0])])
+        r.instance("C:%s:S%d:G%d:shear" % (key, k, si), jid, tpl, origin, bt["u"], bt["n"], dict(track=host), recs, lvl, family="wall-to-floor shear transfer")
 
     def stitch(self, key, k, si, st, base, verticals, a, e, z0, z1, P0, u, lvl):
-        """Screws interconnecting the chord plies (one template per pack end)."""
-        r = self.r; ch = st["chord"]; fs = self.frame_screw
-        b = cfs_sections.parse_designator(ch["section"])["flange"]; npl = int(ch["n"])
-        h = z1 - z0
+        """Tie plates on both faces across the chord plies, and screws through the webs that touch (one template per pack end).
+        Plies that stand toe to toe have no common steel, so only the plates can hold them together."""
+        r = self.r; ch = st["chord"]
+        pc = cfs_sections.parse_designator(ch["section"]); b, npl = pc["flange"], int(ch["n"])
+        h, fasteners = z1 - z0, self.pd["fasteners"]
+        if npl < 2:
+            return
+        tie = self.tie(st, "%s storey %d" % (key, k))
+        tp, hp, per, clear = float(tie["t_in"]), float(tie["height_in"]), int(tie["per_ply"]), float(tie["clear_ends_in"])
+        fs = need(fasteners, tie.get("screw") or "frame_screw", "fasteners"); d = float(fs["d_in"])
+        first_z, last_z = clear + hp / 2.0, h - clear - hp / 2.0
+        if last_z < first_z:
+            raise PhysicalDesignError("physical_design: %s storey %d chord.tie: no tie plate fits between the clear ends of %g in." % (key, k, clear))
+        rise = float(tie["pitch_in"]) if per > 1 else 0.0
+        if (per - 1) * rise + 3.0 * d > hp + 1e-6 or (per > 1 and rise < 3.0 * d - 1e-6):
+            raise PhysicalDesignError("physical_design: %s storey %d chord.tie: %d screws at %g in. do not fit on a %g in. plate" % (key, k, per, rise, hp))
+        steps = self.divide(last_z - first_z, tie["spacing_in"]) if last_z - first_z > 0.01 else 0
+        levels = [first_z + (last_z - first_z) * i / max(1, steps) for i in range(steps + 1)]
+        web = self.details.merge("%s storey %d chord.stitch" % (key, k), ch["stitch"], dict(record=ch["stitch_record"])) if ch.get("stitch") else None
         for tag, s_lo in (("A", a), ("B", e - npl * b)):
             first = None
             for i, (s, fd, sec, mat, role, records) in enumerate(sorted(verticals, key=lambda v: v[0]), 1):
@@ -637,13 +778,20 @@ class WallModel(object):
                     break
             if first is None:
                 continue
-            zs = [6.0 + 12.0 * i for i in range(int((h - 12.0) // 12.0) + 1)]
-            parts = [cyl("scr-%02d-%03d" % (j, i), "screw", fs["material"], [j * b - (s_first - s_lo), -0.6, z], [0.0, 1.0, 0.0], 1.2, float(fs["d_in"]) / 2.0, role="chord ply interconnection")
-                     for j in range(1, npl) for i, z in enumerate(zs, 1)]
-            if not parts:
-                continue
+            x0, half, parts = s_lo - s_first, pc["depth"] / 2.0, []                    # x0: outer edge of the pack from the first web
+            for i, z in enumerate(levels, 1):
+                for side, sg in (("a", 1.0), ("b", -1.0)):
+                    parts.append(box("tie-%02d%s" % (i, side), "tie_plate", tie.get("material") or ch["material"], [x0, half if sg > 0 else -half - tp, z - hp / 2.0], [npl * b, tp, hp], role="tie plate across the plies", thickness_in=tp))
+                    parts += [cyl("scr-%02d%s-%d-%d" % (i, side, j + 1, q + 1), "screw", fs["material"], [x0 + b * (j + 0.5), sg * (half + tp + 0.05), z + rise * (q - (per - 1) / 2.0)], [0.0, -sg, 0.0], tp + 0.55, d / 2.0, size=fs.get("size"), role="tie plate to the plies")
+                              for j in range(npl) for q in range(per)]
+            if web:                                      # webs touch between plies 2 and 3, 4 and 5, ...
+                ws, nw = need(fasteners, web.get("screw") or "frame_screw", "fasteners"), int(web["rows"])
+                gw, end_z = float(web["gauge_in"]) if nw > 1 else 0.0, float(web["end_in"])
+                m = self.divide(h - 2.0 * end_z, web["spacing_in"])
+                parts += [cyl("web-%02d-%03d-%d" % (j, i + 1, q + 1), "screw", ws["material"], [x0 + j * b - pc["t"] - 0.05, (q / max(1.0, nw - 1.0) - 0.5 if nw > 1 else 0.0) * gw, end_z + (h - 2.0 * end_z) * i / m], [1.0, 0.0, 0.0], 2.0 * pc["t"] + 0.35, float(ws["d_in"]) / 2.0, size=ws.get("size"), role="chord ply interconnection")
+                          for j in range(2, npl, 2) for i in range(m + 1) for q in range(nw)]
             receivers = [dict(id="ply", kind="member", axis=[[0.0, 0.0, 0.0], [0.0, 0.0, h]])]
-            tpl = r.template("CHORD-STITCH", parts, receivers, [ch["stitch_record"]], "Screws at 12 in. o.c. interconnecting adjacent chord plies over the storey height")
+            tpl = r.template("CHORD-STITCH", parts, receivers, [ch["stitch_record"]], "Tie plates %g x %g in. on both faces across the chord plies at most %g in. apart, %d screws to each ply%s" % (npl * b, hp, float(tie["spacing_in"]), per, "; screws at %g in. in %d row(s) through touching webs" % (float(web["spacing_in"]), int(web["rows"])) if web else ""))
             origin = self.pt(P0, u, s_first, z0)
             jid = r.joint("J:%s:S%d:G%d:%s:stitch" % (key, k, si, tag), origin, lvl, attachments=[(first, 0.0, [0.0, 0.0, 0.0])])
             r.instance("C:%s:S%d:G%d:%s:stitch" % (key, k, si, tag), jid, tpl, origin, u, [-u[1], u[0], 0.0], dict(ply=first), [ch["stitch_record"]], lvl, family="chord interconnection")
@@ -663,20 +811,31 @@ class WallModel(object):
             mid = r.member("%s:H:%s:%d" % (base, op["id"], i + 1), "header", [self.pt(P0, u, a, zc, n, off), self.pt(P0, u, e, zc, n, off)], hd["section"], hd["material"],
                            [sg * n[0], sg * n[1], 0.0], lvl, [hd["record"]], storey=k, wall_line=key, role="header ply")
             plies.append(mid)
+        if len(plies) > 2:
+            raise PhysicalDesignError("physical_design: opening %s: a header of %d plies would put plies in one place; use one or two" % (op["id"], len(plies)))
         jm = op["jamb"]; fs = self.frame_screw
         clip = op.get("clip_record") or hd["record"]
-        nscr = max(2, int(op.get("clip_screws", 4)))
+        num = self.header_clip(op); nscr, tc, leg, hc = int(num["clip_screws"]), float(num["t_in"]), float(num["leg_in"]), float(num["height_in"])
+        dia, rows_h = float(fs["d_in"]), int(math.ceil(nscr / 2.0))
+        if hc > p["depth"] - 2.0 * p["t"] or nscr < 2 or (hc - 6.0 * dia) / max(1, nscr - 1) < 3.0 * dia / 2.0 or leg - tc < 3.0 * dia:
+            raise PhysicalDesignError("physical_design: opening %s: header clip %g in. high with %g in. legs does not take %d screws in each leg pair at the distances 1.5 d and 3 d" % (op["id"], hc, leg, nscr))
+        thick = p["t"] * len(plies) / 2.0                          # half the thickness of the header webs
         for tag, s, end in (("A", a, "start"), ("B", e, "end")):
             origin = self.pt(P0, u, s, zc, n, p["t"] / 2.0)                 # end of the first ply
             xdir = u if tag == "A" else neg(u)
             ydir = n if tag == "A" else neg(n)
-            sgn = 1.0 if tag == "A" else -1.0                              # local +y points to the first ply's flange side at end A
-            parts = [box("clip-1", "clip_angle", jm["material"], [0.0, sgn * p["t"] / 2.0 if sgn > 0 else p["t"] / 2.0, -p["depth"] / 2.0 + 0.5], [1.5, 0.0566, p["depth"] - 1.0], role="header clip angle"),
-                     box("clip-2", "clip_angle", jm["material"], [0.0, -p["t"] * 1.5 - 0.0566 if sgn > 0 else -p["t"] * 0.5 - 0.0566 - p["t"], -p["depth"] / 2.0 + 0.5], [1.5, 0.0566, p["depth"] - 1.0], role="header clip angle")]
+            yc = (-p["t"] / 2.0 if tag == "A" else p["t"] / 2.0) if len(plies) == 2 else 0.0      # middle of the header webs from the first ply
+            parts = []
+            for i, sg in enumerate((1.0, -1.0), 1):                         # one angle on each side: a leg on the header web, a leg on the jamb web
+                y0, y1, y2 = yc + sg * thick, yc + sg * (thick + tc), yc + sg * (thick + leg)
+                parts += [box("clip-%d" % i, "clip_angle", jm["material"], [0.0, min(y0, y1), -hc / 2.0], [leg, tc, hc], role="header clip angle", leg=1),
+                          box("clip-%d-jamb" % i, "clip_angle", jm["material"], [0.0, min(y1, y2), -hc / 2.0], [tc, leg - tc, hc], role="header clip angle", leg=2)]
+            level = lambda i, m: (hc - 6.0 * dia) * (i / float(m - 1) - 0.5) if m > 1 else 0.0
             for j in range(nscr):
-                z = -p["depth"] / 2.0 + 1.0 + (p["depth"] - 2.0) * j / max(1, nscr - 1)
-                parts.append(cyl("scr-h-%d" % (j + 1), "screw", fs["material"], [0.75, 0.7, z], [0.0, -1.0, 0.0], 1.6, float(fs["d_in"]) / 2.0, size=fs["size"], role="clip to header webs"))
-                parts.append(cyl("scr-j-%d" % (j + 1), "screw", fs["material"], [0.4, 1.2, z + 0.3], [-1.0, 0.0, 0.0], 0.8, float(fs["d_in"]) / 2.0, size=fs["size"], role="clip to jamb"))
+                sg = 1.0 if j % 2 == 0 else -1.0
+                wide = nscr > 1 and leg - tc >= 6.0 * dia                      # two columns where the leg takes them
+                parts.append(cyl("scr-h-%d" % (j + 1), "screw", fs["material"], [tc + (leg - tc) * ((0.25 if j % 2 == 0 else 0.75) if wide else 0.5), yc + thick + tc + 0.05, level(j, nscr)], [0.0, -1.0, 0.0], 2.0 * (thick + tc) + 0.3, dia / 2.0, size=fs["size"], role="clip to header webs"))
+                parts.append(cyl("scr-j-%d" % (j + 1), "screw", fs["material"], [tc + 0.05, yc + sg * (thick + tc + (leg - tc) / 2.0), level(j // 2, rows_h)], [-1.0, 0.0, 0.0], tc + 0.5, dia / 2.0, size=fs["size"], role="clip to jamb"))
             receivers = [dict(id="header", kind="member", axis=[[0.0, 0.0, 0.0], [6.0, 0.0, 0.0]])]
             tpl = r.template("HEADER-CLIP", parts, receivers, [clip], "Clip angle each side of the header with %d screws to the header webs and %d screws to the jamb" % (nscr, nscr))
             jid = r.joint("%s:%s" % (plies[0], tag), origin, lvl, ends=[(plies[0], end)])
@@ -804,22 +963,27 @@ class WallModel(object):
                     off = [pnt[0] - (tr["P0"][0] + tr["u"][0] * s), pnt[1] - (tr["P0"][1] + tr["u"][1] * s), pnt[2] - tr["z"]]
                     jid = r.joint("%s:%s" % (mid, "A" if e_i == 0 else "B"), pnt, lvl, ends=[(mid, endname)] + ([(tops[e_i], "start")] if tops else []), attachments=[(tr["id"], s / tr["length"], off)])
                     ends[e_i].append((jid, s, off))
+            seat = self.bearing(zn); stations = [float(v) for v in seat["stations_in"]]
+            web_t, flange_mid = (0.0, 0.0) if jo.get("envelope") else (p["t"], (p["flange"] - p["t"]) / 2.0)
             for e_i, tr in ((0, tA), (1, tB)):
                 if not ends[e_i]:
                     continue
+                if tr.get("pieces") and (min(stations) < 1.5 * float(fs["d_in"]) - 1e-6 or max(stations) > self.dw / 2.0 - 1.5 * float(fs["d_in"]) + 1e-6):
+                    raise PhysicalDesignError("physical_design: zone %s: the joist ends at the middle of the wall, so bearing screws at %s in. from its end do not all pass the joist flange and the %g in. track" % (zn["id"], stations, self.dw))
+                inward = (1.0 if e_i == 0 else -1.0) * (1.0 if (tr["n"][1] if span == "Y" else tr["n"][0]) > 0 else -1.0)      # from the joist end along the joist, on local y of the bearing line
                 recs = [zn["bearing_record"]] + ([zn["uplift_record"]] if zn.get("uplift_record") else [])
                 s0 = min(s for _j, s, _o in ends[e_i])
                 parts = []
                 for i, (_j, s, off) in enumerate(sorted(ends[e_i], key=lambda v: v[1]), 1):
                     lx = s - s0
-                    for j, dy in enumerate((-0.6, 0.6), 1):
-                        parts.append(cyl("scr-%03d-%d" % (i, j), "screw", fs["material"], [lx + 0.8, dy, tr["t"] / 2.0 + 0.2], neg(Z), 0.6, float(fs["d_in"]) / 2.0, size=fs["size"], role="joist flange to top track"))
+                    for j, dy in enumerate(stations, 1):
+                        parts.append(cyl("scr-%03d-%d" % (i, j), "screw", fs["material"], [lx + flange_mid, inward * dy, tr["t"] / 2.0 + 0.2], neg(Z), 0.6, float(fs["d_in"]) / 2.0, size=fs["size"], role="joist flange to top track"))
                     if zn.get("uplift_record"):
                         uc = zn.get("uplift_clip") or {}
-                        parts.append(box("clip-%03d" % i, "clip_angle", uc.get("material", jo["material"]), [lx - 0.05, -float(uc.get("width_in", 2.0)) / 2.0, tr["t"] / 2.0],
+                        parts.append(box("clip-%03d" % i, "clip_angle", uc.get("material", jo["material"]), [lx - web_t / 2.0 - float(uc.get("t_in", 0.0451)), -float(uc.get("width_in", 2.0)) / 2.0, tr["t"] / 2.0],
                                          [float(uc.get("t_in", 0.0451)), float(uc.get("width_in", 2.0)), float(uc.get("height_in", 3.0))], role=uc.get("role", "uplift clip angle")))
                 receivers = [dict(id="track", kind="member", axis=[[0.0, 0.0, 0.0], [max(1.0, max(s for _j, s, _o in ends[e_i]) - s0), 0.0, 0.0]])]
-                tpl = r.template("JOIST-BEARING", parts, receivers, recs, "Two %s screws through each joist bottom flange into the wall top track%s" % (fs["size"], ("; " + (zn.get("uplift_clip") or {}).get("text", "uplift clip angle at each joist")) if zn.get("uplift_record") else ""))
+                tpl = r.template("JOIST-BEARING", parts, receivers, recs, "%d %s screws through each joist bottom flange into the wall top track%s" % (len(stations), fs["size"], ("; " + (zn.get("uplift_clip") or {}).get("text", "uplift clip angle at each joist")) if zn.get("uplift_record") else ""))
                 origin = self.pt(tr["P0"], tr["u"], s0, tr["z"])
                 jid = r.joint("J:L%d:%s:%s:bearing" % (lvl, zn["id"], "A" if e_i == 0 else "B"), origin, lvl, attachments=[(tr["id"], s0 / tr["length"], [0.0, 0.0, 0.0])])
                 cid = r.instance("C:L%d:%s:%s:bearing" % (lvl, zn["id"], "A" if e_i == 0 else "B"), jid, tpl, origin, tr["u"], tr["n"], dict(track=tr["id"]), recs, lvl, family="joist bearing")
@@ -841,6 +1005,7 @@ class WallModel(object):
     # ---- whole building ----
     def build(self):
         pd = self.pd
+        self.missing_numbers()
         ops = {}
         for op in pd.get("openings", []):
             ops.setdefault((op["line"], int(op["story"])), []).append(op)
@@ -895,7 +1060,7 @@ class WallModel(object):
         for i in range(na):
             x = (-1.0 if i % 2 == 0 else 1.0) * (pw / 2.0 - 1.75)
             y = 0.0 if na <= 2 else (-1.0 if i < 2 else 1.0) * (plen / 2.0 - 1.75)
-            bparts.append(cyl("anchor-%d" % (i + 1), "anchor_rod", bs["anchor_material"], [x, y, -tp - emb], Z, emb + tp + 2.0, da / 2.0, diameter_in=da, role="post base anchor"))
+            bparts.append(cyl("anchor-%d" % (i + 1), "anchor_rod", bs["anchor_material"], [x, y, -tp - emb], Z, emb + tp + 2.0, da / 2.0, diameter_in=da, size=inches(da), role="post base anchor"))
         nsb, nsc = int(bs.get("n_screws", 0)), int(cap.get("n_screws", 0))
         hw = pp["depth"] / 2.0
         for j in range(nsb):
@@ -923,7 +1088,7 @@ class WallModel(object):
             for sg in sides:
                 for j in range(per):
                     for q, sy in enumerate((-1.0, 1.0), 1):
-                        parts.append(cyl("bolt-%s-%d-%d" % ("L" if sg < 0 else "R", j + 1, q), "bolt", cap["bolt_material"], [sg * (1.5 + 2.5 * j), sy * (cl / 2.0 - 1.25), -0.5], Z, tc + 1.5, db / 2.0, diameter_in=db, role="beam bottom flange to cap plate"))
+                        parts.append(cyl("bolt-%s-%d-%d" % ("L" if sg < 0 else "R", j + 1, q), "bolt", cap["bolt_material"], [sg * (1.5 + 2.5 * j), sy * (cl / 2.0 - 1.25), -0.5], Z, tc + 1.5, db / 2.0, diameter_in=db, size=inches(db), role="beam bottom flange to cap plate"))
             for j in range(nsc):
                 parts.append(cyl("scr-%d" % (j + 1), "screw", cap["screw_material"], [(-1.0 if j % 2 == 0 else 1.0) * (hw + 0.2), 0.0, -1.0 - 1.0 * (j // 2)], [1.0 if j % 2 == 0 else -1.0, 0.0, 0.0], 0.8, float(cap["screw_d_in"]) / 2.0, role="cap sleeve to post web"))
             receivers = [dict(id="post", kind="member", axis=[[0.0, 0.0, -12.0], [0.0, 0.0, 0.0]])]; bind = dict(post=pid)
@@ -976,7 +1141,13 @@ def build(job, save=True):
     model._loaded_sha = physical_inputs.fingerprint(current) if current else None
     rec = Recorder(model)
     kind = need(pd, "kind", "root")
-    if kind == "wall":
+    placed = physical_assembly.read_set_out(root, pd)
+    if placed is not None and kind != "wall":
+        raise PhysicalDesignError("physical_design: a set-out is read for kind 'wall' only")
+    result = None
+    if placed is not None:
+        result = physical_assembly.build_located(pd, pkg, placed, rec, cyl, box, trial=not save)
+    elif kind == "wall":
         WallModel(cfg, pkg, pd, rec).build()
     elif kind == "portal":
         try:
@@ -989,6 +1160,8 @@ def build(job, save=True):
     dispose_unlinked(rec, pkg)
     d = model.value["declarations"]
     summary = {k: len(d.get(k, [])) for k in ("members", "panels", "openings", "joints", "connections", "assemblies", "profiles", "materials")}
+    if result:
+        summary.update(screws=result["screws"], screws_moved=result["moved"], screw_conflicts=result["open"], screw_conflict_examples=result["examples"])
     if save:
         summary.update(model.save(root))
     return summary
