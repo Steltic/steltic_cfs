@@ -312,6 +312,37 @@ def _level_shares(lines, story, dim_ft, shift, extent=None):
     return out
 
 
+def founded_story(line, stories):
+    """Story at whose base the line stands on a foundation: base_story, or the lowest story when the line has
+    walls there. None for a line that stops above another story without a foundation (a discontinuity)."""
+    pres = [k for k in stories if line.present(k)]
+    if not pres:
+        return None
+    if line.base_story is not None:
+        return line.base_story if line.base_story == pres[0] else None
+    return pres[0] if pres[0] == min(stories) else None
+
+
+def mixed_base_groups(lines, stories):
+    """Walls of ONE line (same position) that stand on foundations at DIFFERENT levels. Returns (groups, notes);
+    a group with a wall that is interrupted or not founded is not returned but named in notes."""
+    order, gs = _position_groups(lines)
+    ks, out, notes = sorted(stories), [], []
+    for x in order:
+        grp = [ln for ln in gs[x] if any(ln.present(k) for k in ks)]
+        base = {ln.name: founded_story(ln, ks) for ln in grp}
+        if len({b for b in base.values() if b is not None}) < 2:
+            continue
+        bad = [ln.name for ln in grp if base[ln.name] is None or
+               [k for k in ks if ln.present(k)] != list(range(base[ln.name], max(k for k in ks if ln.present(k)) + 1))]
+        if bad:
+            notes.append("walls %s at %.2f ft have foundations at different levels, but %s is interrupted or not founded: "
+                         "their shear is shared by length only" % (", ".join(ln.name for ln in grp), x, ", ".join(bad)))
+        else:
+            out.append(grp)
+    return out, notes
+
+
 def _lever_targets(lines, story, x_d):
     """Flexible-diaphragm (simple-span) transfer of a concentrated shear at position x_d to
     the lines present at `story`: lever rule between the nearest present positions on either
@@ -368,7 +399,7 @@ def presence_issues(lines, stories, direction="", fatal_only=False):
     return out
 
 
-def distribute(story_forces, lines, dim_ft, shift=0.05, extent_by_story=None):
+def distribute(story_forces, lines, dim_ft, shift=0.05, extent_by_story=None, shares=None):
     """story_forces = {story: F_kip} (the LEVEL force at the top of each story) for ONE
     direction; lines = [WallLine] resisting it. Returns
       {story: {line: dict(V, V_shifted, V_story, V_story_shifted, F_level, F_level_shifted,
@@ -387,6 +418,8 @@ def distribute(story_forces, lines, dim_ft, shift=0.05, extent_by_story=None):
     goes to its stepped foundation instead (founded_kip). v_unit_plf = V_story_shifted / L
     (0 where absent). extent_by_story={story: (lo_ft, hi_ft)} limits a level's diaphragm to
     part of the strip (split levels / roof steps: e.g. the lower roof of a step).
+    shares = function(story) -> {line: (fraction, fraction_shifted)} of the level force in place of the seismic
+    tributary shares (the wind screen passes face widths); presence, transfers and foundations are then the same.
     Raises NoResistingLineError when a story has no present line. Equilibrium is asserted."""
     extent_by_story = extent_by_story or {}
     stories = sorted(story_forces, reverse=True)
@@ -395,7 +428,7 @@ def distribute(story_forces, lines, dim_ft, shift=0.05, extent_by_story=None):
     above = None
     for k in stories:
         F = float(story_forces[k])
-        sh = _level_shares(lines, k, dim_ft, shift, extent_by_story.get(k))
+        sh = shares(k) if shares else _level_shares(lines, k, dim_ft, shift, extent_by_story.get(k))
         if sh is None:
             if extent_by_story.get(k) is not None and any(ln.present(k) for ln in lines):
                 raise NoResistingLineError(

@@ -16,6 +16,9 @@ cfg schema (feet/psf; internal kip-inch):
 cfg = dict(
   span_ft=60.0, eave_ft=20.0, apex_ft=26.0, spacing_ft=25.0,       # one interior frame
   purlin_spacing_ft=5.0, girt_spacing_ft=6.0,                      # node/brace stations
+  purlin_line=dict(section="800Z250-54", lap_ft=1.5),              # or "simple"; schema in secondary_lines.py
+  girt_line=dict(section="800Z250-54", lap_ft=1.0), n_frames=6,    # or bays_ft=[...]; frame_position=None
+  #   the frame takes the REACTIONS of these lines, not load x spacing; not stated -> upper bound with a notice
   col_section="2x800S250-97", raf_section="2x800S250-97",
   #   "800S250-97" single channel | "Nx<des>" N-ply back-to-back built-up (N even, 2..8),
   #   "Nx<des>/box" toe-to-toe boxed | "HSS12X12X5/8" cold-formed HSS | "800Z250-68" Z
@@ -59,6 +62,7 @@ import re
 import cfs_sections as SEC
 import cfs_systems as CS
 import eff_stiffness as EFF
+import secondary_lines as SL
 
 try:
     import numpy as np
@@ -1366,11 +1370,30 @@ def _node_at(meta, fr, x, y):
     return min(fr.nodes, key=lambda k: math.hypot(fr.nodes[k][0] - x, fr.nodes[k][1] - y))
 
 
+def line_factors(cfg):
+    """Reactions of the purlin and girt lines on the frame as factors on load x spacing_ft (secondary_lines)."""
+    try:
+        return SL.frame_factors(cfg)
+    except SL.LineInputError as e:
+        raise PortalInputError("purlin and girt lines: %s" % e)
+
+
+def _dead_taken_out(cfg):
+    """True when the minimum-dead combinations count on less roof dead load than case D carries: collateral that
+    may be absent, or a purlin reaction that is smaller on another frame ("Dc" = the difference)."""
+    if float(cfg.get("collateral", 0.0) or 0.0) > 0.0:
+        return True
+    lf = line_factors(cfg)
+    return lf["factors"]["roof"] - lf["min_dead"] > 1e-9
+
+
 def _case_loads(fr, members, meta, cfg, case):
     """Apply one elementary case. Returns the load list [(kind, target, values)] the combo
     assembler replays with its factor ('m': member local (axial, perp) kip/in; 'n': nodal
     (Fx, Fy, Mz) kip / kip-in)."""
     sp_ft = cfg["spacing_ft"]
+    lines = line_factors(cfg)
+    lf = lines["factors"]
     out = []
     truss = bool(cfg.get("truss_roof"))
     eL, eR = meta["eave_nodes"]
@@ -1395,10 +1418,11 @@ def _case_loads(fr, members, meta, cfg, case):
         out.append(("n", eL, (Fx * (1 - fR), Fy * (1 - fR), 0.0)))
         out.append(("n", eR, (Fx * fR, Fy * fR, 0.0)))
 
-    def gravity_on_rafters(psf_of_x, basis):
+    def gravity_on_rafters(psf_of_x, basis, factor):
         """Gravity psf (function of element mid x) on every rafter element ->
-        local (axial, perp). basis 'projection' (per horizontal) or 'length'."""
-        k = sp_ft / 1000.0 / 12.0
+        local (axial, perp). basis 'projection' (per horizontal) or 'length'; factor = reaction
+        of the purlin line / tributary width."""
+        k = sp_ft * factor / 1000.0 / 12.0
         for idx in raf_idxs():
             el = fr.elems[idx]
             (x1, y1), (x2, y2) = fr.nodes[el[0]], fr.nodes[el[1]]
@@ -1425,7 +1449,7 @@ def _case_loads(fr, members, meta, cfg, case):
 
     if case == "D":
         Droof = cfg["D_roof"] + cfg.get("collateral", 0.0)
-        gravity_on_rafters(lambda x: Droof, "length")
+        gravity_on_rafters(lambda x: Droof, "length", lf["roof"])
         if cfg.get("self_weight", True):                # CFS-25: frame self-weight
             for lab, idxs in members.items():
                 sec = (meta["secs"]["col"] if lab.startswith("col") else
@@ -1444,11 +1468,13 @@ def _case_loads(fr, members, meta, cfg, case):
                         # truss_roof frame, whose ROOF loads (not its self-weight) go to the eaves as truss reactions
                         out.append(("m", idx, (-wsw * s, -wsw * c)))
         point_loads(("D",))
-    elif case == "Dc":                                  # collateral alone: taken back out of the 0.9D combinations
-        col = float(cfg.get("collateral", 0.0) or 0.0)
-        gravity_on_rafters(lambda x: col, "length")
+    elif case == "Dc":                                  # taken back out of the 0.9D combinations: the collateral, and
+        # the roof dead load above the smallest purlin reaction of the frames covered
+        out_psf = float(cfg.get("collateral", 0.0) or 0.0) * lf["roof"] + \
+            cfg["D_roof"] * (lf["roof"] - lines["min_dead"])
+        gravity_on_rafters(lambda x: out_psf, "length", 1.0)
     elif case == "Lr":
-        gravity_on_rafters(lambda x: cfg["Lr"], "projection")
+        gravity_on_rafters(lambda x: cfg["Lr"], "projection", lf["Lr"])
         point_loads(("Lr",))
     elif case == "L":
         point_loads(("L",))
@@ -1461,11 +1487,11 @@ def _case_loads(fr, members, meta, cfg, case):
             out.append(("n", _node_at(meta, fr, x, y), (H, 0.0, H * arm)))
     elif case == "S_bal":
         ps = snow_ps(cfg)
-        gravity_on_rafters(lambda x: ps, "projection")
+        gravity_on_rafters(lambda x: ps, "projection", lf["snow"])
         point_loads(("S_bal",))
     elif case == "S_min":
         pm = snow_pm(cfg)
-        gravity_on_rafters(lambda x: pm, "projection")
+        gravity_on_rafters(lambda x: pm, "projection", lf["roof"])
     elif case in ("S_unb_L", "S_unb_R"):
         fw, fl = cfg.get("unbalanced_factors", (0.3, 1.5))
         ps = snow_ps(cfg)
@@ -1474,7 +1500,7 @@ def _case_loads(fr, members, meta, cfg, case):
         if meta.get("multi_span"):
             # pooled halves: every LEFT half (raf_L) vs every RIGHT half (raf_R)
             left = set(members["raf_L"])
-            k = sp_ft / 1000.0 / 12.0
+            k = sp_ft * lf["roof"] / 1000.0 / 12.0
             for idx in raf_idxs():
                 el = fr.elems[idx]
                 (x1, y1), (x2, y2) = fr.nodes[el[0]], fr.nodes[el[1]]
@@ -1483,14 +1509,14 @@ def _case_loads(fr, members, meta, cfg, case):
                 wline = (fL if idx in left else fR) * ps * k * abs(c)
                 put_rafter(idx, -wline * s, -wline * c)
         else:
-            gravity_on_rafters(lambda x: ps * (fL if x < xmid else fR), "projection")
+            gravity_on_rafters(lambda x: ps * (fL if x < xmid else fR), "projection", lf["roof"])
     elif case.startswith("S_part_"):
         k_ = int(case.split("_")[-1])
         segs = _partial_segments(cfg)
         a, b = segs[k_]
         ps = snow_ps(cfg)
         gravity_on_rafters(lambda x: ps * (1.0 if a - 1e-6 <= x <= b + 1e-6 else 0.5),
-                           "projection")
+                           "projection", lf["roof"])
     elif case.startswith("W"):
         wc = meta.get("_wind")
         if wc is None:
@@ -1498,7 +1524,8 @@ def _case_loads(fr, members, meta, cfg, case):
         c = next((c_ for c_ in wc["cases"] if c_["name"] == case), None)
         if c is None:
             return out
-        k = sp_ft / 1000.0 / 12.0
+        k = sp_ft * lf["roof"] / 1000.0 / 12.0           # purlins
+        kw = sp_ft * lf["walls"] / 1000.0 / 12.0         # girts
         for lab, idxs in members.items():
             if lab.startswith("col"):
                 p = c["walls"].get(lab, 0.0)
@@ -1506,7 +1533,7 @@ def _case_loads(fr, members, meta, cfg, case):
                 for idx in idxs:
                     # col_L: local +y' = -x (outward) -> + toward surface pushes +x (w = -p);
                     # col_R: local +y' = -x (inward)  -> + toward surface pushes -x (w = +p)
-                    w_ = (-p if lab == "col_L" else (p if lab == "col_R" else 0.0)) * k
+                    w_ = (-p if lab == "col_L" else (p if lab == "col_R" else 0.0)) * kw
                     w_ += -drag                                # drag along +x*dir: y' = -x
                     if w_:
                         out.append(("m", idx, (0.0, w_)))
@@ -1530,7 +1557,7 @@ def _case_loads(fr, members, meta, cfg, case):
                 put_rafter(idx, 0.0, -p * k)            # + toward the top surface = -y'
         for side, Fx in c.get("edge_Fx") or []:
             nd = meta["roof_edge_nodes"][0 if side == "L" else 1]
-            out.append(("n", nd, (Fx, 0.0, 0.0)))
+            out.append(("n", nd, (Fx * lf["roof"], 0.0, 0.0)))
     elif case in ("E", "E_neg"):
         sh = seismic_base_shear(cfg)
         if sh:
@@ -1749,8 +1776,9 @@ def lrfd_combos(cfg, wind=None):
                 nm = "1.2D+1.0%s%s+%s" % (w, ("+" + ln) if ln else "", cn)
                 combos.append((nm, addL(dict({"D": 1.2, w: 1.0}, **cc), lv, 1.0)))
     # collateral (sprinklers, ceilings, ducts) may be absent: it is not counted on to resist uplift or overturning,
-    # so the minimum-dead combinations take it back out ("Dc" = collateral alone)
-    col = float(cfg.get("collateral", 0.0) or 0.0) > 0.0
+    # so the minimum-dead combinations take it back out ("Dc"), with the roof dead load above the smallest purlin
+    # reaction of the frames covered
+    col = _dead_taken_out(cfg)
 
     def dmin(f):
         return {"D": f, "Dc": -f} if col else {"D": f}
@@ -2197,7 +2225,12 @@ def run(cfg):
             res["notes"].append("wind: " + wmsg)
     snow_names, snow_notes = snow_case_names(cfg)
     res["notes"] += snow_notes
-    names = ["D", "Lr"] + snow_names + (["Dc"] if float(cfg.get("collateral", 0.0) or 0.0) > 0.0 else [])
+    lines = line_factors(cfg)
+    if not any(any(c.get("walls", {}).values()) for c in wind["cases"]):
+        lines["girts"].update(status="not used", notice=None, basis="no wind on side walls")
+    res["secondary_lines"] = lines
+    res["notes"] += [lines[k]["notice"] for k in ("purlins", "girts") if lines[k]["notice"]]
+    names = ["D", "Lr"] + snow_names + (["Dc"] if _dead_taken_out(cfg) else [])
     if _has_L(cfg):
         names.append("L")
         if _has_LH(cfg):
@@ -2610,6 +2643,7 @@ def _demo_cfg():
     spacing). Deliberately NOT one of the P-models or test briefs (firewall)."""
     return dict(span_ft=40.0, eave_ft=14.0, apex_ft=17.0, spacing_ft=15.0,
                 purlin_spacing_ft=5.0, girt_spacing_ft=6.0,
+                purlin_line="simple", girt_line="simple",       # plain tributary statics
                 col_section="2x1200S350-118", raf_section="2x1200S350-97", base="pinned",
                 D_roof=4.5, Lr=20.0, snow_pg=10.0,
                 wind=dict(V=115.0, exposure="C", enclosed=True),
