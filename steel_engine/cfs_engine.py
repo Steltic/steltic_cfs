@@ -435,7 +435,7 @@ def line_secant_stiffness(cfg, line, story, v_plf, T_kip):
 _TERMS = ("bending", "shear", "slip", "anchorage", "strap", "ot_bending")
 
 
-def line_response(cfg, line, Vstory):
+def line_response(cfg, line, Vstory, signed=False):
     """Deflection of one wall line's stack under its STORY shears {story: V_kip} (absent
     stories must carry 0). Per present story (ASCE 7-22 12.8.6.5: story drift = difference of
     the displacements at the top and bottom of the story):
@@ -453,7 +453,11 @@ def line_response(cfg, line, Vstory):
     Segments act in parallel (secant K_i = V_i/delta_i at the line's unit shear); line-level
     terms and rotations are K-weighted. A discontinuity (line absent below) restarts the
     rotation chain: the wall above sits on a transfer element whose deformation is NOT
-    included -- 'notes' says so. Returns {story: dict(...)} for PRESENT stories only."""
+    included -- 'notes' says so. signed=True keeps the sign of the story shears in the moments, rotations and drifts
+    (walls tied to each other, where a story shear can reverse); by default magnitudes are stacked.
+    Returns {story: dict(...)} for PRESENT stories only."""
+    mag = (lambda v: v) if signed else abs
+    sgn = (lambda v: -1.0 if v < 0 else 1.0) if signed else (lambda v: 1.0)
     H = cfg["heights_ft"]
     system = cfg.get("system")
     ks = sorted(Vstory)
@@ -462,18 +466,23 @@ def line_response(cfg, line, Vstory):
             raise ValueError("line %s carries %.3f kip at story %s where it has NO wall -- the "
                              "shear must be transferred (wall_line.distribute does this)"
                              % (line.name, Vstory[k], k))
-    M_top, M_base = {}, {}
-    M = 0.0
+    M_top, M_base, M_abs = {}, {}, {}
+    M = Ma = 0.0
     for k in sorted(ks, reverse=True):
         if not line.present(k):
-            M = 0.0
+            M = Ma = 0.0
             continue
+        Ma += abs(Vstory[k]) * H[k - 1]
+        M_abs[k] = Ma
         M_top[k] = M
-        M = M + abs(Vstory[k]) * H[k - 1]
+        M = M + mag(Vstory[k]) * H[k - 1]
         M_base[k] = M
     out = {}
     theta = 0.0
     chain_note = None
+    # secant stiffness below this unit shear is constant; signed: a story shear may pass through zero, where the
+    # anchorage take-up would make the drift jump
+    v_floor = max([1.0] + [0.05 * abs(Vstory[k]) * 1000.0 / line.length(k) for k in ks if signed and line.present(k)])
     for k in ks:
         if not line.present(k):
             if theta > 0:
@@ -485,10 +494,10 @@ def line_response(cfg, line, Vstory):
         L = line.length(k)
         h_in = H[k - 1] * 12.0
         v_plf = V * 1000.0 / L
-        T = M_base[k] / L
-        m_top = M_top[k] / L
+        T = abs(M_base[k]) / L
+        m_top = abs(M_top[k]) / L
         wp = wall_props_for(cfg, line, k)
-        v_eval = max(v_plf, 1.0)
+        v_eval = max(v_plf, v_floor)
         Ksum, Kth = 0.0, 0.0
         terms = dict((t, 0.0) for t in _TERMS)
         assumed, notes, eqs = [], [], []
@@ -512,7 +521,10 @@ def line_response(cfg, line, Vstory):
                 eqs.append(r["equation"])
         terms = dict((t, terms[t] / Ksum) for t in _TERMS)
         dtheta = Kth / Ksum
-        own = V / Ksum if V > 0 else 0.0
+        if signed:                       # direction of the rotation; where opposed shears nearly cancel the moment, the
+            # anchorage take-up closes gradually from one side to the other instead of jumping
+            dtheta *= max(-1.0, min(1.0, M_base[k] / (0.05 * M_abs[k]))) if M_abs[k] > 0 else 0.0
+        own = V / Ksum * sgn(Vstory[k]) if V > 0 else 0.0
         if V <= 0:
             terms = dict((t, 0.0) for t in _TERMS)
         rot = theta * h_in
@@ -520,7 +532,7 @@ def line_response(cfg, line, Vstory):
         if chain_note and chain_note not in notes:
             notes.append(chain_note)
         terms["rotation_from_below"] = rot
-        out[k] = dict(V=V, v_unit_plf=v_plf, K_own_kip_in=Ksum,
+        out[k] = dict(V=V * sgn(Vstory[k]), v_unit_plf=v_plf, K_own_kip_in=Ksum,
                       K_kip_in=(V / drift) if (V > 0 and drift > 0) else Ksum,
                       drift_in=drift, drift_own_in=own, drift_rot_in=rot,
                       theta_base_rad=theta, dtheta_rad=dtheta,
@@ -529,6 +541,128 @@ def line_response(cfg, line, Vstory):
                       equation="; ".join(eqs), assumed=assumed, notes=notes)
         theta += dtheta
     return out
+
+
+# ---------------- walls of one line on foundations at different levels ----------------
+
+MIXED_BASE_BASIS = (
+    "analysis choice: the larger of (1) the equal-displacement share, the walls of the line having the same "
+    "displacement at every level they share and each its own foundation (equilibrium and compatibility with the "
+    "S400 wall deflections), and (2) the length share, the split by sheathed length, kept as a second bound only")
+
+
+def equal_displacement_shears(cfg, group, F, start, tol=1e-5, n_iter=1500):
+    """Story shears of the walls of one line that stand on foundations at different levels (split level, stem wall).
+
+    Mechanics: the collector ties the walls at every level they share, so they have ONE displacement there; each
+    wall is a chain of story springs from its own foundation. Level by level the shears of the walls below, less
+    those of the walls that continue above, balance the force F[k] that enters the line. A wall on a high stem wall
+    is stiffer than one that starts a story lower, so it takes more than its length share, and the shear of the
+    lower wall can reverse. Story spring: V = K_own (u_top - u_bottom - h theta), with K_own and the rotation theta
+    from line_response at the current shears (the slip term is not linear), solved to convergence.
+
+    group = [WallLine]; F = {level: kip}; start = {name: {story: V}}. Returns ({name: {story: V}} signed,
+    dict(iterations, displacement_gap), the largest difference of the displacements at a common level over the
+    largest displacement)."""
+    ks = sorted(k for k in F if any(ln.present(k) for ln in group))
+    base = {ln.name: WL.founded_story(ln, sorted(F)) for ln in group}
+    ix = {k: i for i, k in enumerate(ks)}
+    V = {ln.name: {k: (start[ln.name].get(k, 0.0) if ln.present(k) else 0.0) for k in F} for ln in group}
+    size = max(sum(abs(f) for f in F.values()), 1e-9)
+    step, best, stall = 1.0, None, 0
+    for it in range(1, n_iter + 1):
+        A, b, sp = [[0.0] * len(ks) for _ in ks], [F[k] for k in ks], {}
+        for ln in group:
+            for k, r in line_response(cfg, ln, V[ln.name], signed=True).items():
+                kw, rot = r["K_own_kip_in"], r["drift_rot_in"]
+                sp[(ln.name, k)] = (kw, rot)
+                i, j = ix[k], (None if k == base[ln.name] else ix[k - 1])
+                A[i][i] += kw
+                b[i] += kw * rot
+                if j is not None:
+                    A[j][j] += kw
+                    A[i][j] -= kw
+                    A[j][i] -= kw
+                    b[j] -= kw * rot
+        u = _gauss(A, b)
+        change = 0.0
+        for ln in group:
+            for k in ks:
+                if (ln.name, k) not in sp:
+                    continue
+                kw, rot = sp[(ln.name, k)]
+                v = kw * (u[ix[k]] - (0.0 if k == base[ln.name] else u[ix[k - 1]]) - rot)
+                change = max(change, abs(v - V[ln.name][k]))
+                V[ln.name][k] += step * (v - V[ln.name][k])
+        if change < tol * size:
+            break
+        if best is None or change < 0.98 * best:
+            best, stall = change, 0
+        else:
+            stall += 1
+            if stall >= 5:                                  # not contracting: damp the iteration
+                step, best, stall = max(0.6 * step, 0.01), change, 0
+    disp = {}
+    for ln in group:
+        d = 0.0
+        for k, r in sorted(line_response(cfg, ln, V[ln.name], signed=True).items()):
+            d += r["drift_in"]
+            disp.setdefault(k, []).append(d)
+    top = max([abs(x) for v in disp.values() for x in v] + [1e-9])
+    return V, dict(iterations=it, displacement_gap=max(max(v) - min(v) for v in disp.values()) / top)
+
+
+def share_mixed_bases(cfg, lines, dist):
+    """Rewrite a wall_line.distribute result for the lines whose walls stand on foundations at different levels
+    (wall_line.mixed_base_groups): every wall is designed for the LARGER of its equal-displacement share and its
+    length share in every story. The equal displacement is the mechanics; no provision of the standards gives a rule
+    for this case, and the length share is only a second bound (MIXED_BASE_BASIS). The two bounds do not act together,
+    so the design shears of such a line add up to more than the applied force. All other lines stay as they are.
+    Returns (dist, records, notes)."""
+    ks = sorted(dist)
+    groups, notes = WL.mixed_base_groups(lines, ks)
+    records = []
+    for grp in groups:
+        names = [ln.name for ln in grp]
+        length, equal, info = {}, {}, None
+        for sfx in ("", "_shifted"):
+            FK = "founded_shifted_kip" if sfx else "founded_kip"
+            length[sfx] = {n: {k: dist[k][n]["V_story" + sfx] for k in ks} for n in names}
+            F = {k: sum(dist[k][n]["V" + sfx] + (dist[k][n].get(FK) or 0.0) for n in names) for k in ks}
+            equal[sfx], info = equal_displacement_shears(cfg, grp, F, length[sfx])
+        for ln in grp:
+            n = ln.name
+            above = {"": 0.0, "_shifted": 0.0}
+            for k in reversed(ks):
+                r = dist[k][n]
+                for sfx in ("", "_shifted"):
+                    v = max(abs(length[sfx][n][k]), abs(equal[sfx][n][k])) if ln.present(k) else 0.0
+                    FK = "founded_shifted_kip" if sfx else "founded_kip"
+                    if r.get(FK):
+                        r[FK] = above[sfx]
+                    r["V_story" + sfx] = v
+                    r["V" + sfx] = v - above[sfx]
+                    above[sfx] = v
+                if ln.present(k):
+                    r["v_unit_plf"] = r["V_story_shifted"] * 1000.0 / r["wall_len_ft"]
+                    r["V_length_share_kip"] = length["_shifted"][n][k]
+                    r["V_equal_displacement_kip"] = equal["_shifted"][n][k]
+        assumed = sorted({a for ln in grp for r in line_response(cfg, ln, equal["_shifted"][ln.name], True).values()
+                          for a in r["assumed"]})
+        records.append(dict(
+            position_ft=grp[0].pos, lines=names, founded_at_story={ln.name: WL.founded_story(ln, ks) for ln in grp},
+            by_story={k: {ln.name: dict(length_share_kip=round(length["_shifted"][ln.name][k], 3),
+                                        equal_displacement_share_kip=round(equal["_shifted"][ln.name][k], 3),
+                                        design_kip=round(dist[k][ln.name]["V_story_shifted"], 3))
+                          for ln in grp if ln.present(k)} for k in ks},
+            assumed=assumed, basis=MIXED_BASE_BASIS, **info))
+        if info["displacement_gap"] > 0.01:
+            notes.append("walls %s: the equal-displacement solution did not close (difference %.1f %% of the displacement)"
+                         % (", ".join(names), 100.0 * info["displacement_gap"]))
+        if assumed:
+            notes.append("walls %s share their shear by stiffness, and the stiffness uses an assumed wall schedule (%s): "
+                         "declare the selected schedule in wall_props and run again" % (", ".join(names), ", ".join(assumed)))
+    return dist, records, notes
 
 
 def analyze_line(cfg, line, story_shears, n_iter=3):
@@ -677,27 +811,29 @@ def run(cfg):
 
         def _dist(Fx):
             # (extent kwarg only when declared: cfgs that wrap WL.distribute keep working)
-            return WL.distribute(Fx, lines, dim, extent_by_story=ext) if ext else \
+            d_ = WL.distribute(Fx, lines, dim, extent_by_story=ext) if ext else \
                 WL.distribute(Fx, lines, dim)
-        dist = _dist(ed["Fx"])
+            return (d_, [], []) if semirigid else share_mixed_bases(cfg, lines, d_)
+        dist, mixed, mixed_notes = _dist(ed["Fx"])
         line_Cd = {}
         if sd["per_line"] and not semirigid:
             # 12.2.3.3 exception: each line's forces from ITS system's ELF (same tributaries)
             by_sys = {}
             for nm, (skey, sseis) in sd["per_line"].items():
                 if skey not in by_sys:
-                    by_sys[skey] = _dist(elf(cfg, seis=sseis)["Fx"])
+                    by_sys[skey] = _dist(elf(cfg, seis=sseis)["Fx"])[0]
                 for k in dist:
                     dist[k][nm] = by_sys[skey][k][nm]
                 line_Cd[nm] = sseis["Cd"]
         if semirigid:
             depth = cfg["plan_ft"][0] if dirn == "X" else cfg["plan_ft"][1]
-            dres = analyze_semirigid(cfg, lines, dist, depth)
+            dres = analyze_semirigid(cfg, lines, dist, depth, mixed=mixed)
         else:
             dres = {}
             for ln in lines:
                 shears = {k: dist[k][ln.name]["V_shifted"] for k in ed["Fx"]}
                 dres[ln.name] = analyze_line(cfg, ln, shears)
+        warn += ["%s: %s" % (dirn, t) for t in mixed_notes]
         # spring-model shears as per-story increments (absent stories carry 0 story shear)
         model_shears = {k: {} for k in ed["Fx"]}
         for ln in lines:
@@ -772,7 +908,7 @@ def run(cfg):
             drift_limit_none=dl is None,
             drift_limit_basis=dl_basis,
             stability=stability, stability_flags=stab_flags, stability_warnings=stab_warn,
-            transfers=transfers,
+            transfers=transfers, mixed_base_lines=mixed,
             drift_basis="story drift = S400 single-story deflection (E1.4.1.4-1 / E2.4.1.4-1 / "
                         "E3.4.4 / E6.4.1.4) + chord strain from the overturning above + h x "
                         "rotation carried from the stories below (chord axial + hold-down/rod "
@@ -820,7 +956,7 @@ def _gauss(A, b):
     return x
 
 
-def analyze_semirigid(cfg, lines, dist, depth_ft, n_iter=3):
+def analyze_semirigid(cfg, lines, dist, depth_ft, n_iter=3, mixed=None):
     """Stage 2c semi-rigid path: wall-line secant springs COUPLED by story-level diaphragm
     shear springs between adjacent lines (K_d = G'_dia x depth / gap). The solved system
     REDISTRIBUTES story forces by relative stiffness -- this is where the model-vs-tributary
@@ -829,7 +965,10 @@ def analyze_semirigid(cfg, lines, dist, depth_ft, n_iter=3):
     type/fastening -- in S240/manufacturer data and states it in the report).
     Wall springs are the EFFECTIVE secants of line_response (S400 deflection + rotation
     carried from below); a line absent at a story has no wall spring there (its level node is
-    held by the diaphragm springs, which carry the transfer). Loads = the tributary LEVEL
+    held by the diaphragm springs, which carry the transfer). A line with base_story stands on its own foundation:
+    its lowest spring goes to the ground, not to the diaphragm. Walls of one line with foundations at different levels
+    are tied to one displacement at every level, and each is given the larger of the solved shear and its length share
+    (records appended to mixed, see share_mixed_bases). Loads = the tributary LEVEL
     forces (F_level_shifted). Returns {line_name: {story: dict(V, v_unit_plf, K_kip_in,
     drift_in, dr_ratio, T_kip, ...)}} for present stories."""
     N = cfg["stories"]
@@ -845,6 +984,8 @@ def analyze_semirigid(cfg, lines, dist, depth_ft, n_iter=3):
         for k in stories:
             Kw[(ln.name, k)] = lr[k]["K_kip_in"] if k in lr else 0.0
     out = None
+    tied = WL.mixed_base_groups(lines, stories)[0]
+    group_of = {ln.name: i for i, g in enumerate(tied) for ln in g}
     for _ in range(n_iter):
         K = [[0.0] * n for _ in range(n)]
         F = [0.0] * n
@@ -853,7 +994,7 @@ def analyze_semirigid(cfg, lines, dist, depth_ft, n_iter=3):
                 i = idx[(ln.name, k)]
                 kw = Kw[(ln.name, k)]
                 K[i][i] += kw
-                if k > 1:
+                if k > 1 and k != ln.base_story:
                     j = idx[(ln.name, k - 1)]
                     K[j][j] += kw
                     K[i][j] -= kw
@@ -863,8 +1004,11 @@ def analyze_semirigid(cfg, lines, dist, depth_ft, n_iter=3):
         for a, b in zip(order, order[1:]):
             gap = abs(b.pos - a.pos)
             if gap < 1e-6:
-                continue
-            kd = Gp * depth_ft / gap
+                if a.name not in group_of or group_of[a.name] != group_of.get(b.name):
+                    continue
+                kd = 1.0e4 * max(max(Kw.values()), Gp * depth_ft)          # one line: the collector ties the walls
+            else:
+                kd = Gp * depth_ft / gap
             for k in stories:
                 i, j = idx[(a.name, k)], idx[(b.name, k)]
                 K[i][i] += kd; K[j][j] += kd
@@ -874,7 +1018,7 @@ def analyze_semirigid(cfg, lines, dist, depth_ft, n_iter=3):
         for ln in order:
             Vsp = {}
             for k in stories:
-                du = u[idx[(ln.name, k)]] - (u[idx[(ln.name, k - 1)]] if k > 1 else 0.0)
+                du = u[idx[(ln.name, k)]] - (u[idx[(ln.name, k - 1)]] if k > 1 and k != ln.base_story else 0.0)
                 Vsp[k] = Kw[(ln.name, k)] * du if ln.present(k) else 0.0
             lr = line_response(cfg, ln, Vsp)
             for k, r in lr.items():
@@ -882,6 +1026,20 @@ def analyze_semirigid(cfg, lines, dist, depth_ft, n_iter=3):
                     Kw[(ln.name, k)] = r["K_kip_in"]
                 r["V"] = Vsp[k]                  # keep the sign of the solved spring shear
             out[ln.name] = lr
+    for g in tied:
+        by = {k: {} for k in stories}
+        for ln in g:
+            Vd = {k: 0.0 for k in stories}
+            for k in out[ln.name]:
+                ve, vl = out[ln.name][k]["V"], dist[k][ln.name]["V_story_shifted"]
+                Vd[k] = max(abs(ve), abs(vl))
+                by[k][ln.name] = dict(length_share_kip=round(vl, 3), equal_displacement_share_kip=round(ve, 3),
+                                      design_kip=round(Vd[k], 3))
+            out[ln.name] = line_response(cfg, ln, Vd)
+        if mixed is not None:
+            mixed.append(dict(position_ft=g[0].pos, lines=[ln.name for ln in g], by_story=by, basis=MIXED_BASE_BASIS,
+                              founded_at_story={ln.name: WL.founded_story(ln, stories) for ln in g},
+                              assumed=sorted({a for ln in g for r in out[ln.name].values() for a in r["assumed"]})))
     return out
 
 

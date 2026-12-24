@@ -312,7 +312,8 @@ def _cfs_engine_res(cfg):
     """The demand-side result the CFS report renders (same dispatch as cfs_pipeline)."""
     if cfg.get("structure_kind") == "component":
         import cfs_frame as CF
-        res = CF.run(dict(cfg, base="fixed", structure_kind="portal"))
+        res = CF.run(dict(dict(purlin_line="simple", girt_line="simple"),
+                          **dict(cfg, base="fixed", structure_kind="portal")))
         res["preflight_warnings"] = [w for w in res.get("preflight_warnings", [])
                                      if "P-DELTA" not in w]
         return res

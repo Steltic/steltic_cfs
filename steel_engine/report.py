@@ -2568,6 +2568,7 @@ def _cfs_seed_blocks(pkg):
         verdict = {True: "PASS", False: "<b>FAIL</b>"}.get(sd.get("ok"), "<b>not evaluated</b>")
         h.append("<h3>Strap ductility (S400 E3.4.1(a))</h3><p>%s &mdash; %s</p>"
                  % (verdict, _pt(sd.get("message", ""))))
+    h += _cfs_mixed_base_table(pkg.get("mixed_base_lines"))
     tr = pkg.get("discontinuity_transfers") or []
     if tr:
         rows = [[_pt(t.get("id", "")), _pt(t.get("story", "")), _pt(t.get("line", "")),
@@ -2581,6 +2582,31 @@ def _cfs_seed_blocks(pkg):
         h.append("<h4>P-&Delta; amplification (&sect;12.8.7, 0.10 &lt; &theta; &le; &theta;<sub>max</sub>)</h4><ul>%s</ul>"
                  % "".join("<li>%s</li>" % _pt(w) for w in sw))
     return "".join(h)
+
+
+def _cfs_mixed_base_table(recs):
+    """Walls of one line on foundations at different levels: both shares and the design shear (list of blocks)."""
+    h = []
+    for m in recs or []:
+        if not isinstance(m, dict):
+            continue
+        rows = []
+        for case, by in [("seismic", m.get("by_story") or {})] + [
+                ("wind, Case %s" % c, b) for c, b in sorted((m.get("wind_by_case") or {}).items())]:
+            for k in sorted(by, key=int, reverse=True):
+                for n, r in by[k].items():
+                    rows.append([_pt(case), _pt(k), _pt(n), _num_or(r.get("equal_displacement_share_kip"), "%.2f"),
+                                 _num_or(r.get("length_share_kip"), "%.2f"), _num_or(r.get("design_kip"), "%.2f")])
+        if rows:
+            h.append("<h3>Walls %s (%s direction): one line on foundations at different levels</h3>"
+                     % (_pt(", ".join(m.get("lines") or [])), _pt(m.get("direction", "")))
+                     + _table(["Load", "Story", "Wall", "Equal-displacement share (kip)", "Length share (kip)",
+                               "Design shear (kip)"], rows)
+                     + "<p>%s. %s%s</p>" % (_pt(str(m.get("basis", ""))[:1].upper() + str(m.get("basis", ""))[1:]),
+                                             "Shears without &rho;; a negative value acts against the story shear.",
+                                             (" Wall stiffness from an assumed schedule: %s." % _pt(", ".join(m["assumed"])))
+                                             if m.get("assumed") else ""))
+    return h
 
 
 def _cfs_schedules_section(pkg, cfg=None, res=None):
@@ -4761,12 +4787,48 @@ def _cfs_component_job(cfg):
     return str((cfg or {}).get("structure_kind", "")).lower() in ("purlin", "girt", "component")
 
 
+def _cfs_line_rows(sl):
+    """Rows of section 3 for the reactions of the purlin and girt lines on the frame."""
+    if not sl:
+        return []
+    f, P, G = sl["factors"], sl["purlins"], sl["girts"]
+    girts = G["status"] != "not used"
+    if P["status"] == "simple" and G["status"] in ("simple", "not used"):
+        return [["Purlins and girts" if girts else "Purlins", "end at every frame: the frame takes the load of its "
+                                                              "tributary width"]]
+    n = lambda v: "%.2f" % v
+    t = "roof dead load, wind on the roof and unbalanced snow &times; %s; balanced snow with partial loading &times; %s; " \
+        "roof live load%s &times; %s" % (n(f["roof"]), n(f["snow"]), " with partial loading" if sl.get("Lr_partial") else "",
+                                        n(f["Lr"]))
+    if girts:
+        t += "; wind on the side walls &times; %s" % n(f["walls"])
+    t += "; roof dead load that resists uplift &times; %s" % n(sl["min_dead"])
+    rows = [["Reactions of continuous purlins%s on the frame, as factors on the tributary width"
+             % (" and girts" if girts else ""), t]]
+    by = []
+    for key, nm in (("first_interior", "first interior frame"), ("interior", "interior frame"), ("end", "end frame")):
+        fr = [r for r in sl.get("by_frame") or [] if r["position"] == key]
+        if fr:
+            by.append("%s: roof &times; %s" % (nm, n(max(r["roof"] for r in fr)))
+                      + (", walls &times; %s" % n(max(r["walls"] for r in fr)) if girts else ""))
+    if by:
+        rows.append(["Reactions by frame, all bays loaded", "; ".join(by)])
+    one = P["basis"] == G["basis"] or not girts
+    rows.append(["Basis of the reactions", _pt(P["basis"]) if one else "%s; %s" % (_pt(P["basis"]), _pt(G["basis"]))])
+    for x in (P, G):
+        if x.get("notice"):
+            rows.append(["<b>Assumption to confirm</b>", _pt(x["notice"])])
+    return rows
+
+
 def _cfs_portal_loads(cfg, res, pkg):
     """Section 3 of the portal report: the frame loads (wind pressures for both internal-pressure
     cases, seismic per frame, load cases); load values are in the design basis."""
     s = cfg.get("seis") or {}
     h = ["<h2>3. %s</h2>" % ("Purlin and girt loads" if _cfs_component_job(cfg) else "Frame loads")]
     rows = [["Frame tributary width", _ft(cfg.get("spacing_ft"))]]
+    if not _cfs_component_job(cfg):
+        rows += _cfs_line_rows(pkg.get("secondary_lines") or res.get("secondary_lines"))
     wb = pkg.get("wind_basis") or res.get("wind_basis") or {}
     if wb.get("basis"):
         _cc = bool(re.search(r"Ch\.\s*30", str(wb.get("basis")))) and not re.search(r"Ch\.\s*2[78]", str(wb.get("basis")))
@@ -5559,7 +5621,7 @@ _CFS_PORTAL_SHOWN = {"members", "connections", "anchorage", "schedules", "drift_
                      "independent_tributary", "period_rayleigh", "two_stage_framework", "rho",
                      "rho_basis", "L_factor", "L_factor_basis", "diaphragm_basis", "drift_basis",
                      "drift_limit_basis", "capacity_design_applicability", "elf_by_direction",
-                     "wind_basis_by_dir", "gravity_framing", "discontinuity_transfers",
+                     "wind_basis_by_dir", "gravity_framing", "discontinuity_transfers", "mixed_base_lines",
                      "stability_warnings", "governing_hazard", "sample_calcs", "sample_calculations",
                      "design_agent", "report_mode", "materials", "occupancy", "project_title",
                      "detailing", "seismic", "sbmf", "crane", "design_model", "custom_model",
